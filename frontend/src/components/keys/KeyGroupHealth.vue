@@ -24,6 +24,14 @@
                 {{ percent(row.latest.cacheRate) }}
               </strong>
             </span>
+            <span class="whitespace-nowrap" :title="t('channelMonitorV3.avgTtftHint')">
+              {{ t('channelMonitorV3.avgTtft') }}
+              <strong class="font-semibold tabular-nums text-gray-800 dark:text-gray-100">{{ formatStreamingAvgTtft(row.latest.streamingAvgTtftMs) }}</strong>
+            </span>
+            <span class="whitespace-nowrap" :title="t('channelMonitorV3.typicalTpsHint')">
+              {{ t('channelMonitorV3.typicalTps') }}
+              <strong class="font-semibold tabular-nums text-gray-800 dark:text-gray-100">{{ formatStreamingOutputTps(row.latest.streamingOutputTps) }}</strong>
+            </span>
             <span
               v-if="row.latest.health === 'unknown'"
               class="whitespace-nowrap text-gray-600 dark:text-gray-300"
@@ -62,7 +70,7 @@ import { useI18n } from 'vue-i18n'
 import type { MonitorCoverage, MonitorMatrixRow } from '@/api/channelMonitorV2'
 import { passiveTimelineWindow } from '@/components/user/monitor/passiveTimeline'
 import { useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
-import { availabilityBarClass, availabilityTextClass, formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
+import { availabilityBarClass, availabilityTextClass, formatMonitorPercent, formatStreamingAvgTtft, formatStreamingOutputTps, streamingSpeedTooltip } from '@/features/channel-monitor-v2/monitorFormat'
 import { keyGroupHealthTimeline } from './keyGroupHealth'
 
 const props = defineProps<{
@@ -118,6 +126,7 @@ function pointTitle(point: Point) {
   if (!point.covered) return t('channelMonitorV3.pointUncovered', { time })
   if (!point.health) return t('channelMonitorV3.timelineNoData', { time })
   const metrics = t('channelMonitorV3.summary', { success: percent(point.availability), cache: percent(point.cacheRate) })
-  return point.health === 'unknown' ? `${time} · ${t('keys.groupHealth.lowSample')} · ${metrics}` : `${time} · ${metrics}`
+  const title = point.health === 'unknown' ? `${time} · ${t('keys.groupHealth.lowSample')} · ${metrics}` : `${time} · ${metrics}`
+  return title + streamingSpeedTooltip(point.streamingAvgTtftMs, point.streamingOutputTps, t)
 }
 </script>

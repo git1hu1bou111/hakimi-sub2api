@@ -157,7 +157,10 @@ export interface MonitorSnapshot {
 
 export interface MonitorMatrixBucket {
   bucket_start: string
-  metrics: MonitorMetric
+  metrics: MonitorMetric & {
+    streaming_avg_ttft_ms?: number | null
+    streaming_output_tps_p50?: number | null
+  }
   health: MonitorHealth
 }
 

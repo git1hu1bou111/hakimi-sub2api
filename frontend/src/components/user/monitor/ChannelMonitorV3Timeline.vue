@@ -61,7 +61,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { MonitorMatrixBucket } from '@/api/channelMonitorV2'
 import { minuteMs, type PassiveTimelineWindow } from './passiveTimeline'
-import { availabilityBarClass, cacheRateForDisplay, formatMonitorMs, formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
+import { availabilityBarClass, cacheRateForDisplay, formatMonitorMs, formatMonitorPercent, streamingSpeedTooltip } from '@/features/channel-monitor-v2/monitorFormat'
 
 const props = withDefaults(defineProps<{
   buckets?: MonitorMatrixBucket[]
@@ -182,8 +182,8 @@ function timelineBar(start: number, bucket?: MonitorMatrixBucket): TimelineBar {
       time,
       availability: formatMonitorPercent(1 - bucket.metrics.error_rate, locale.value || 'zh-CN'),
       cache: formatMonitorPercent(cacheRateForDisplay(bucket.metrics.cache_rate, props.cacheRateDisplayCap), locale.value || 'zh-CN'),
-      ttft: formatMonitorMs(bucket.metrics.ttft.p50_ms),
-    }),
+      ttft: formatMonitorMs(bucket.metrics.ttft?.p50_ms),
+    }) + streamingSpeedTooltip(bucket.metrics.streaming_avg_ttft_ms, bucket.metrics.streaming_output_tps_p50, t),
   }
 }
 

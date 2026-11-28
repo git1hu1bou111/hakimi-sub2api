@@ -27,6 +27,8 @@ export function keyGroupHealthTimeline(row: MonitorMatrixRow, window: PassiveTim
       health: hasMetrics ? bucket?.health?.overall ?? 'unknown' : null,
       availability,
       cacheRate,
+      streamingAvgTtftMs: metrics?.streaming_avg_ttft_ms,
+      streamingOutputTps: metrics?.streaming_output_tps_p50,
     }
   })
   // Empty grid cells carry no measurement. Never fill them from the full-range aggregate.

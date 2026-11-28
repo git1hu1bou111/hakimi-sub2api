@@ -1,4 +1,4 @@
-import type { MonitorCoverage, MonitorRange } from '@/api/channelMonitorV2'
+import type { MonitorCoverage, MonitorMatrixBucket, MonitorRange } from '@/api/channelMonitorV2'
 
 const ranges = {
   '90m': { length: 18, seconds: 300 },
@@ -23,6 +23,21 @@ export interface PassiveTimelineWindow {
   trailing?: TrailingCoverage
 }
 
+export function latestPassiveBucket(buckets: MonitorMatrixBucket[], window: PassiveTimelineWindow) {
+  const { start, step, length, trailing } = window
+  let latest: MonitorMatrixBucket | undefined
+  let latestTime = -Infinity
+  for (const bucket of buckets) {
+    const time = Date.parse(bucket.bucket_start)
+    if (!bucket.metrics || !Number.isFinite(time) || time <= latestTime) continue
+    if (trailing && (!trailing.compatible || !trailing.ready || time < start || time >= start + length * step ||
+      (time - start) % step !== 0 || Math.max(time, trailing.from) >= Math.min(time + step, trailing.through))) continue
+    latest = bucket
+    latestTime = time
+  }
+  return latest
+}
+
 export function passiveTimelineWindow(range: MonitorRange, coverage: MonitorCoverage | undefined, receivedAt: number): PassiveTimelineWindow {
   const { length, seconds } = ranges[range]
   const step = seconds * 1000
@@ -32,7 +47,7 @@ export function passiveTimelineWindow(range: MonitorRange, coverage: MonitorCove
     // Trailing windows start one minute after a five-minute mark. Legacy
     // matrices use different minute membership and cannot populate this grid.
     const anchoredStart = requestedStart % step === minuteMs ? requestedStart : requestedEnd - length * step
-    const compatible = anchoredStart > 0 && anchoredStart % step === minuteMs
+    const compatible = coverage?.bucket_seconds === seconds && anchoredStart > 0 && anchoredStart % step === minuteMs
     const through = Date.parse(coverage?.data_through ?? '')
     const from = Date.parse(coverage?.coverage_start ?? '')
     const ready = Date.parse(coverage?.computed_at ?? '') > 0 && through > 0 && from > 0

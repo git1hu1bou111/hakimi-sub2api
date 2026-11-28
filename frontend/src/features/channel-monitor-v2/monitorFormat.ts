@@ -113,6 +113,27 @@ export function formatMonitorMs(value: number | null | undefined): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${Math.round(value)}ms`
 }
 
+export function formatStreamingAvgTtft(ms: number | null | undefined): string {
+  return ms != null && Number.isFinite(ms) && ms >= 0 ? `${(ms / 1000).toFixed(2)}s` : '—'
+}
+
+export function formatStreamingOutputTps(tps: number | null | undefined): string {
+  return tps != null && Number.isFinite(tps) && tps >= 0 ? `${tps.toFixed(1)} tok/s` : '—'
+}
+
+export function streamingSpeedTooltip(
+  avgTtftMs: number | null | undefined,
+  outputTps: number | null | undefined,
+  t: (key: string) => string,
+) {
+  const ttft = formatStreamingAvgTtft(avgTtftMs)
+  const tps = formatStreamingOutputTps(outputTps)
+  return [
+    ttft === '—' ? '' : ` · ${t('channelMonitorV3.avgTtft')} ${ttft}`,
+    tps === '—' ? '' : ` · ${t('channelMonitorV3.typicalTps')} ${tps}`,
+  ].join('')
+}
+
 export function formatMonitorSuccessRate(successRequests: number, requestCount: number): string {
   if (!requestCount) return '-'
   return formatMonitorPercent(successRequests / requestCount)

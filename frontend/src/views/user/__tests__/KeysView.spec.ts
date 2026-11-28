@@ -634,7 +634,7 @@ describe('user KeysView column settings', () => {
         coverage: { requested_start: start, requested_end: end, coverage_start: start, data_through: end, computed_at: end, bucket_seconds: 300 },
         items: [{
           platform: 'anthropic', group_id: 1,
-          buckets: [{ bucket_start: start, metrics: { error_rate: 0.02, cache_rate: 0.75 }, health: { overall: 'healthy' } }],
+          buckets: [{ bucket_start: start, metrics: { error_rate: 0.02, cache_rate: 0.75, streaming_avg_ttft_ms: 2650, streaming_output_tps_p50: 37 }, health: { overall: 'healthy' } }],
         }],
       }
       let resolveMatrix!: (response: typeof matrix) => void
@@ -660,6 +660,8 @@ describe('user KeysView column settings', () => {
       const selected = wrapper.get('[role="option"][aria-selected="true"]')
       expect(selected.text()).toContain('98.0%')
       expect(selected.text()).toContain('75.0%')
+      expect(selected.text()).toContain('2.65s')
+      expect(selected.text()).toContain('37.0 tok/s')
       expect(selected.findAll('[aria-label="keys.groupHealth.history"] > span')).toHaveLength(18)
       await trigger.trigger('click')
       expectNoGroupHealth(wrapper)

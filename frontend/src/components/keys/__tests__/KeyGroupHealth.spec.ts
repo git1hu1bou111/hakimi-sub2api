@@ -90,4 +90,24 @@ describe('KeyGroupHealth', () => {
     expect(wrapper.text()).toContain('70.0%')
     expect(wrapper.text().match(/keys\.groupHealth\.pointTime/g)).toHaveLength(2)
   })
+
+  it('preserves measured zeroes and leaves absent speed fields empty for each platform and point', () => {
+    const previous = bucket(75)
+    previous.metrics.streaming_avg_ttft_ms = 7000
+    previous.metrics.streaming_output_tps_p50 = 95
+    const latest = bucket(85)
+    latest.metrics.streaming_output_tps_p50 = 0
+    latest.metrics.ttft.p50_ms = 900
+    latest.metrics.ttft.avg_ms = 1000
+    const other = bucket(85)
+    other.metrics.streaming_avg_ttft_ms = 340
+    const wrapper = render([row([latest, previous]), row([other], 'gemini')])
+    const [openai, gemini] = wrapper.findAll('span.flex.flex-wrap')
+    expect(openai.text()).toMatch(/avgTtft\s*—/)
+    expect(openai.text()).toContain('0.0 tok/s')
+    expect(gemini.text()).toContain('0.34s')
+    expect(gemini.text()).toMatch(/typicalTps\s*—/)
+    expect(wrapper.text()).not.toContain('95.0 tok/s')
+    expect(wrapper.findAll('[role="img"] > span')[15].attributes('title')).toContain('95.0 tok/s')
+  })
 })

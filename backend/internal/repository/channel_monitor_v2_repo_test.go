@@ -58,7 +58,7 @@ func TestChannelMonitorV2TrailingMinuteMatrix(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	repo := &channelMonitorV2Repository{db: db}
+	repo := NewChannelMonitorV2Repository(db)
 	// Leave the watermark in the recent past so a test crossing a clock
 	// boundary still queries exactly the window below.
 	label := time.Now().UTC().Truncate(5 * time.Minute).Add(-30 * time.Minute)
@@ -88,6 +88,9 @@ func TestChannelMonitorV2TrailingMinuteMatrix(t *testing.T) {
 	mock.ExpectQuery("SELECT id, COALESCE").WithArgs(groups).WillReturnRows(sqlmock.NewRows(strings.Fields("id name platform")).AddRow(71, "A", "openai").AddRow(72, "B", "openai"))
 	mock.ExpectQuery(bin("e", "channel_monitor_v2_error_metrics_1m")).WithArgs("300 seconds", start, label, platforms, groups, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion).WillReturnRows(sqlmock.NewRows(strings.Fields("bucket platform groupid model count")).AddRow(latest, "openai", 71, "m", 1))
 	mock.ExpectCommit()
+	mock.ExpectQuery("SELECT w.idx, perf.avg_ttft_ms, perf.output_tps_p50").
+		WithArgs(pq.Array([]string{"openai"}), pq.Array([]int64{71}), pq.Array([]time.Time{latest}), pq.Array([]time.Time{label})).
+		WillReturnRows(sqlmock.NewRows([]string{"idx", "avg_ttft_ms", "output_tps_p50"}).AddRow(1, nil, 32.5))
 	matrix, err := repo.GetMatrix(context.Background(), filter, cfg, service.ChannelMonitorV2GroupByPlatformGroup, false)
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -98,6 +101,9 @@ func TestChannelMonitorV2TrailingMinuteMatrix(t *testing.T) {
 	require.Equal(t, start, buckets[0].BucketStart)
 	require.Equal(t, int64(300), *buckets[0].Metrics.TTFT.P50Ms)
 	require.Equal(t, latest, buckets[1].BucketStart)
+	require.Nil(t, buckets[0].Metrics.StreamingOutputTPSP50)
+	require.Nil(t, buckets[1].Metrics.StreamingAvgTTFTMs)
+	require.Equal(t, 32.5, *buckets[1].Metrics.StreamingOutputTPSP50)
 	require.Equal(t, int64(2), buckets[1].Metrics.ErrorRequests)
 	require.Equal(t, 0.0, buckets[1].Metrics.SuccessRate)
 	require.Equal(t, .5, buckets[1].Metrics.ErrorRate)
@@ -582,4 +588,52 @@ func TestChannelMonitorV2CatalogFilterClearsMultiSelectDimensions(t *testing.T) 
 	// Group seeding without multi-select uses full config allow-list.
 	require.Equal(t, []int64{3, 4}, configuredChannelMonitorV2GroupIDs(catalog, cfg))
 	require.Equal(t, []int64{3}, configuredChannelMonitorV2GroupIDs(filter, cfg))
+}
+
+func TestChannelMonitorV2StreamingCacheUsesExactAuthorizedWindows(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	cache := newChannelMonitorV2StreamCache()
+	start := time.Date(2026, 11, 29, 0, 56, 0, 0, time.UTC)
+	matrixFor := func(id int64, platform string, bucket, from, through time.Time) *service.ChannelMonitorV2Matrix {
+		return &service.ChannelMonitorV2Matrix{
+			Coverage: service.ChannelMonitorV2Coverage{CoverageStart: from, DataThrough: through},
+			Items: []service.ChannelMonitorV2MatrixRow{{
+				Platform: platform, GroupID: &id,
+				Buckets: []service.ChannelMonitorV2TrendPoint{{BucketStart: bucket.Add(-5 * time.Minute)}, {BucketStart: bucket}},
+			}},
+		}
+	}
+	expect := func(id int64, platform string, from, through time.Time, ttft, tps any) {
+		mock.ExpectQuery("SELECT w.idx").
+			WithArgs(pq.Array([]string{platform}), pq.Array([]int64{id}), pq.Array([]time.Time{from}), pq.Array([]time.Time{through})).
+			WillReturnRows(sqlmock.NewRows([]string{"idx", "avg", "p50"}).AddRow(1, ttft, tps))
+	}
+	from, through := start.Add(time.Minute), start.Add(3*time.Minute)
+	first := matrixFor(9, "openai", start, from, through)
+	expect(9, "openai", from, through, 1234.5, nil)
+	cache.attach(context.Background(), db, first)
+	latest := &first.Items[0].Buckets[1].Metrics
+	require.Equal(t, 1234.5, *latest.StreamingAvgTTFTMs)
+	require.Nil(t, latest.StreamingOutputTPSP50)
+	require.Nil(t, first.Items[0].Buckets[0].Metrics.StreamingAvgTTFTMs)
+
+	// Another viewer sees the same cached group and a second independently
+	// authorized group. Only that group's older, complete window needs SQL.
+	older := start.Add(-10 * time.Minute)
+	next := matrixFor(9, "openai", start, from, through)
+	next.Items = append(next.Items, matrixFor(10, "gemini", older, older, through).Items[0])
+	next.Coverage.CoverageStart = older.Add(-time.Minute)
+	// The first coverage slice now starts at :56 rather than :57, a different
+	// population. Prime exactly that key, then test overlapping viewer scopes.
+	partial := matrixFor(9, "openai", start, older, through)
+	expect(9, "openai", start, through, 567.0, 20.5)
+	cache.attach(context.Background(), db, partial)
+	expect(10, "gemini", older, older.Add(5*time.Minute), nil, 14.0)
+	cache.attach(context.Background(), db, next)
+	require.Equal(t, 20.5, *next.Items[0].Buckets[1].Metrics.StreamingOutputTPSP50)
+	require.Nil(t, next.Items[1].Buckets[1].Metrics.StreamingAvgTTFTMs)
+	require.Equal(t, 14.0, *next.Items[1].Buckets[1].Metrics.StreamingOutputTPSP50)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

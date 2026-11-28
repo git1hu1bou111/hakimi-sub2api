@@ -69,11 +69,12 @@
           >
             <ChannelMonitorV3Card
               v-for="row in section.rows"
-              :key="row.group_id"
+              :key="groupRowKey(row)"
               :row="row"
               :user-rate-multiplier="getUserRateMultiplier(row.group_id)"
               :countdown-seconds="countdownSeconds"
               :timeline-window="matrix.timeline"
+              :recent-speed-bucket="recentSpeedBuckets.get(groupRowKey(row))"
               :coverage="matrix.timeline.trailing ? snapshot?.coverage : matrix.coverage"
             />
           </div>
@@ -84,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -93,10 +94,10 @@ import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import * as api from '@/api/channelMonitorV2'
 import userGroupsAPI from '@/api/groups'
-import type { MonitorFilter, MonitorMatrixResponse, MonitorMatrixRow, MonitorRange, MonitorSnapshot } from '@/api/channelMonitorV2'
+import type { MonitorFilter, MonitorMatrixBucket, MonitorMatrixResponse, MonitorMatrixRow, MonitorRange, MonitorSnapshot } from '@/api/channelMonitorV2'
 import type { Group } from '@/types'
 import ChannelMonitorV3Card from '@/components/user/monitor/ChannelMonitorV3Card.vue'
-import { passiveTimelineWindow, type PassiveTimelineWindow } from '@/components/user/monitor/passiveTimeline'
+import { latestPassiveBucket, passiveTimelineWindow, type PassiveTimelineWindow } from '@/components/user/monitor/passiveTimeline'
 import ProviderIcon from '@/components/user/monitor/ProviderIcon.vue'
 import { providerGradient, useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 import { formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
@@ -113,6 +114,7 @@ const ranges = computed(() => [
 const filter = ref<MonitorFilter>({ range: '90m', platforms: [], groupIds: [], models: [] })
 const snapshot = ref<MonitorSnapshot | null>(null)
 const matrix = ref<(MonitorMatrixResponse & { timeline: PassiveTimelineWindow }) | null>(null)
+const recentSpeedBuckets = shallowRef(new Map<string, MonitorMatrixBucket>())
 const loading = ref(false)
 const refreshing = ref(false)
 const userGroupRates = ref<Record<number, number>>({})
@@ -175,6 +177,7 @@ const latestSnapshotMetrics = computed(() => {
 function formatPercent(value: number) { return formatMonitorPercent(value, locale.value || 'zh-CN') }
 function formatTime(value?: string | number) { if (!value) return '-'; return new Intl.DateTimeFormat(locale.value || undefined, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) }
 function setRange(value: MonitorRange) { filter.value = { ...filter.value, range: value } }
+function groupRowKey(row: MonitorMatrixRow) { return `${row.platform}/${row.group_id}` }
 
 function getUserRateMultiplier(groupId?: number) {
   if (!groupId) return null
@@ -205,16 +208,32 @@ async function reload(silent = true) {
   refreshing.value = true
   if (!silent) loading.value = true
   try {
-    const [nextSnapshot, nextMatrix] = await Promise.all([
+    const main = Promise.all([
       api.getSnapshot(requestedFilter, false, request.signal),
       api.getMatrix(requestedFilter, 'platform_group', false, request.signal, requestedFilter.range === '90m'),
     ])
+    const recent = requestedFilter.range === '90m' ? undefined : api.getMatrix(
+      { ...requestedFilter, range: '90m' }, 'platform_group', false, request.signal, true,
+    ).catch(() => undefined)
+    const [nextSnapshot, nextMatrix] = await main
     if (request.signal.aborted || controller !== request) return
     snapshot.value = nextSnapshot
     matrix.value = {
       ...nextMatrix,
       timeline: passiveTimelineWindow(requestedFilter.range, nextMatrix.coverage, Date.now()),
     }
+    recentSpeedBuckets.value = new Map()
+    // Publish the selected history immediately, even if the optional five-minute source is slow.
+    void recent?.then(result => {
+      if (!result || request.signal.aborted || controller !== request) return
+      const window = passiveTimelineWindow('90m', result.coverage, Date.now())
+      const buckets = new Map<string, MonitorMatrixBucket>()
+      for (const row of result.items) {
+        const bucket = latestPassiveBucket(row.buckets, window)
+        if (bucket) buckets.set(groupRowKey(row), bucket)
+      }
+      recentSpeedBuckets.value = buckets
+    })
     // Active intelligence probes must not wait for the passive monitor's
     // optional five-minute refresh. Keep the faster bootstrap polling intact.
     scheduleRefresh(nextSnapshot.coverage.bootstrap?.active ? 10 : Math.min(60, nextSnapshot.config.refresh_interval_seconds))

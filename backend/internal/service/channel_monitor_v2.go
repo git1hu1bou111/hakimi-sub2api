@@ -94,6 +94,9 @@ type ChannelMonitorV2Filter struct {
 }
 
 type ChannelMonitorV2Metric struct {
+	// Only the latest measured five-minute point in each V3 group row is enriched.
+	StreamingAvgTTFTMs       *float64                `json:"streaming_avg_ttft_ms,omitempty"`
+	StreamingOutputTPSP50    *float64                `json:"streaming_output_tps_p50,omitempty"`
 	SuccessRequests          int64                   `json:"success_requests"`
 	ErrorRequests            int64                   `json:"error_requests"`
 	RequestCount             int64                   `json:"request_count"`

@@ -16,7 +16,8 @@ import (
 type channelMonitorV2Repository struct {
 	db *sql.DB
 	// matrixTx belongs to a request-local repository copy; other callers use db.
-	matrixTx *sql.Tx
+	matrixTx          *sql.Tx
+	streamPerformance *channelMonitorV2StreamCache
 }
 
 func (r *channelMonitorV2Repository) matrixReader() sqlQueryer {
@@ -27,7 +28,7 @@ func (r *channelMonitorV2Repository) matrixReader() sqlQueryer {
 }
 
 func NewChannelMonitorV2Repository(db *sql.DB) service.ChannelMonitorV2Repository {
-	return &channelMonitorV2Repository{db: db}
+	return &channelMonitorV2Repository{db: db, streamPerformance: newChannelMonitorV2StreamCache()}
 }
 
 func (r *channelMonitorV2Repository) GetConfig(ctx context.Context) (*service.ChannelMonitorV2Config, error) {
@@ -412,7 +413,13 @@ func (r *channelMonitorV2Repository) GetMatrix(ctx context.Context, filter servi
 	if err != nil {
 		return nil, err
 	}
-	return matrix, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if groupBy == service.ChannelMonitorV2GroupByPlatformGroup && len(filter.Models) == 0 && filter.Bucket == 5*time.Minute {
+		r.streamPerformance.attach(ctx, r.db, matrix)
+	}
+	return matrix, nil
 }
 
 func (r *channelMonitorV2Repository) readMatrix(ctx context.Context, filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config, groupBy service.ChannelMonitorV2GroupBy, admin bool) (*service.ChannelMonitorV2Matrix, error) {
