@@ -43,13 +43,17 @@ type InflightBalanceReservationRenewer interface {
 }
 
 const (
-	defaultInflightReservationTTL      = 15 * time.Minute
-	defaultInflightDefaultMaxTokens    = 8192
-	inflightReservationReleaseTimeout  = 2 * time.Second
-	inflightReservationReserveTimeout  = 2 * time.Second
-	inflightReservationRenewTimeout    = 2 * time.Second
-	inflightInputBytesPerTokenEstimate = 4
-	inflightUnpricedLogInterval        = time.Minute
+	// InflightReservationBalanceThresholdUSD is an exclusive wallet-balance
+	// threshold. At or above it, requests use normal post-usage billing without
+	// registering or checking wallet reservations. Existing holds are not erased.
+	InflightReservationBalanceThresholdUSD = 1.0
+	defaultInflightReservationTTL          = 15 * time.Minute
+	defaultInflightDefaultMaxTokens        = 8192
+	inflightReservationReleaseTimeout      = 2 * time.Second
+	inflightReservationReserveTimeout      = 2 * time.Second
+	inflightReservationRenewTimeout        = 2 * time.Second
+	inflightInputBytesPerTokenEstimate     = 4
+	inflightUnpricedLogInterval            = time.Minute
 )
 
 // InflightReservation 一次请求的在途预留句柄。
@@ -251,8 +255,8 @@ func (s *BillingCacheService) ReserveInflightBalance(ctx context.Context, user *
 // 调用方须在 handler 结束时调用 HandlerDone（nil 安全）。
 //
 // 以下情况直接放行且不登记预留（fail-open，保持旧行为）：
-// 开关关闭 / 简易模式 / 订阅模式 / estimate <= 0 / 缓存不支持 / 余额读取失败 / Redis 执行失败。
-// 仅当 Redis 明确判定 缓存余额 - 在途合计 < estimate（且已有在途请求）时返回 ErrInsufficientBalance。
+// 开关关闭 / 简易模式 / 订阅模式 / 余额 >= 1 USD / estimate <= 0 / 缓存不支持 / 余额读取失败 / Redis 执行失败。
+// 仅当 Redis 明确判定 缓存余额 - 在途合计 < estimate（且已有在途请求）时返回 ErrInflightBalanceUnavailable。
 func (s *BillingCacheService) ReserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64) (*InflightReservation, error) {
 	return s.reserveInflight(ctx, user, group, subscription, estimate, true, true)
 }
@@ -321,6 +325,12 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 		logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation balance read failed for user %d (fail-open): %v", user.ID, err)
 		return nil, nil
 	}
+	// Use the current billing balance, not the potentially stale API-key user
+	// snapshot and not balance minus pending holds. Top-ups immediately bypass
+	// old holds; falling below the threshold re-enables reservations next time.
+	if balance >= InflightReservationBalanceThresholdUSD {
+		return nil, nil
+	}
 
 	ttl := defaultInflightReservationTTL
 	if cfg.TTLSeconds > 0 {
@@ -336,7 +346,7 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 	}
 	if !allowed {
 		logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.6f inflight=%.6f estimate=%.6f", user.ID, balance, inflight, estimate)
-		return nil, ErrInsufficientBalance
+		return nil, ErrInflightBalanceUnavailable
 	}
 
 	r := &InflightReservation{cache: rc, userID: user.ID, requestID: requestID, amount: estimate, ttl: ttl}

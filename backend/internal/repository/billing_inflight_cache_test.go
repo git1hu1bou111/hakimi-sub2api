@@ -44,7 +44,7 @@ func TestInflightReservation_ConcurrentAdmitsOnlyWhatBalanceCovers(t *testing.T)
 	_, cache, svc := newInflightTestEnv(t, true, 60)
 	ctx := context.Background()
 	user := &service.User{ID: 42}
-	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.99))
 
 	const n = 20
 	var admitted, rejected atomic.Int32
@@ -58,7 +58,7 @@ func TestInflightReservation_ConcurrentAdmitsOnlyWhatBalanceCovers(t *testing.T)
 			<-start
 			release, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 0.3)
 			if err != nil {
-				if !errors.Is(err, service.ErrInsufficientBalance) {
+				if !errors.Is(err, service.ErrInflightBalanceUnavailable) {
 					t.Errorf("unexpected error: %v", err)
 				}
 				rejected.Add(1)
@@ -72,7 +72,7 @@ func TestInflightReservation_ConcurrentAdmitsOnlyWhatBalanceCovers(t *testing.T)
 	wg.Wait()
 	close(releases)
 
-	// balance 1.0, estimate 0.3: first always admitted, then while 1.0 - inflight >= 0.3 → 3 total.
+	// balance 0.99, estimate 0.3: first always admitted, then while 0.99 - inflight >= 0.3 → 3 total.
 	require.Equal(t, int32(3), admitted.Load())
 	require.Equal(t, int32(n-3), rejected.Load())
 	require.Equal(t, int64(3), inflightCount(t, cache, user.ID))
@@ -98,7 +98,7 @@ func TestInflightReservation_FirstRequestAlwaysAdmitted(t *testing.T) {
 	release, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 5)
 	require.NoError(t, err, "a lone request keeps legacy behavior even if estimate exceeds balance")
 	_, err = svc.ReserveInflightBalance(ctx, user, nil, nil, 0.001)
-	require.ErrorIs(t, err, service.ErrInsufficientBalance)
+	require.ErrorIs(t, err, service.ErrInflightBalanceUnavailable)
 	release()
 	release2, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 0.001)
 	require.NoError(t, err)
@@ -109,12 +109,12 @@ func TestInflightReservation_TTLExpiryFreesLeakedReservation(t *testing.T) {
 	_, cache, svc := newInflightTestEnv(t, true, 1)
 	ctx := context.Background()
 	user := &service.User{ID: 9}
-	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.99))
 
 	_, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 0.8) // leaked: never released
 	require.NoError(t, err)
 	_, err = svc.ReserveInflightBalance(ctx, user, nil, nil, 0.8)
-	require.ErrorIs(t, err, service.ErrInsufficientBalance)
+	require.ErrorIs(t, err, service.ErrInflightBalanceUnavailable)
 
 	time.Sleep(1100 * time.Millisecond)
 	release, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 0.8)
@@ -217,7 +217,7 @@ func TestInflightReservation_SequentialInBillingWindowAdmitsOnlyWhatBalanceCover
 	_, cache, svc := newInflightTestEnv(t, true, 60)
 	ctx := context.Background()
 	user := &service.User{ID: 77}
-	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.99))
 
 	const cost = 0.9
 	var pendingBilling []func()
@@ -225,7 +225,7 @@ func TestInflightReservation_SequentialInBillingWindowAdmitsOnlyWhatBalanceCover
 	for i := 0; i < 5; i++ {
 		res, err := svc.ReserveInflight(ctx, user, nil, nil, cost)
 		if err != nil {
-			require.ErrorIs(t, err, service.ErrInsufficientBalance)
+			require.ErrorIs(t, err, service.ErrInflightBalanceUnavailable)
 			continue
 		}
 		admitted++
@@ -243,7 +243,7 @@ func TestInflightReservation_SequentialInBillingWindowAdmitsOnlyWhatBalanceCover
 	}
 	bal, err := cache.GetUserBalance(ctx, user.ID)
 	require.NoError(t, err)
-	require.InDelta(t, 0.1, bal, 1e-9)
+	require.InDelta(t, 0.09, bal, 1e-9)
 	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
 }
 
@@ -251,13 +251,13 @@ func TestInflightReservation_RenewalKeepsStreamingReservationAlive(t *testing.T)
 	_, cache, svc := newInflightTestEnv(t, true, 1)
 	ctx := context.Background()
 	user := &service.User{ID: 78}
-	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.99))
 
 	res, err := svc.ReserveInflight(ctx, user, nil, nil, 0.8)
 	require.NoError(t, err)
 	time.Sleep(2500 * time.Millisecond) // streaming well past the 1s TTL
 	_, err = svc.ReserveInflight(ctx, user, nil, nil, 0.8)
-	require.ErrorIs(t, err, service.ErrInsufficientBalance, "renewed reservation must still count")
+	require.ErrorIs(t, err, service.ErrInflightBalanceUnavailable, "renewed reservation must still count")
 	require.Equal(t, int64(1), inflightCount(t, cache, user.ID))
 
 	res.HandlerDone()

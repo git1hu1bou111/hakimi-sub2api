@@ -24,7 +24,7 @@ export default {
     successRate: 'Availability',
     avgTtft: 'Avg. first token',
     avgTtftHint: 'Mean time to first token recorded by the gateway for successful streaming text requests with a valid first-token measurement.',
-    typicalTps: 'Typical TPS',
+    typicalTps: 'Average TPS',
     typicalTpsHint: 'Median of each successful streaming text request’s output tokens divided by its total seconds, including the wait for the first token. Counts requests with positive output tokens and duration.',
     samples: '{count} requests',
     healthScore: 'Health score',

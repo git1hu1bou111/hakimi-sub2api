@@ -196,7 +196,7 @@ func (s *UpstreamBillingProbeService) readUpstreamWallet(ctx context.Context, a 
 	}
 	req.Header.Set("Authorization", "Bearer "+a.GetCredential("api_key"))
 	req.Header.Set("Accept", "application/json")
-	a.ApplyHeaderOverrides(req.Header)
+	a.ApplyHeaderOverrides(req.Context(), req.Header)
 	resp, err := t.httpUpstream.Do(req, proxy, a.ID, maxInt(a.Concurrency, 1))
 	if err != nil || resp == nil || resp.Body == nil {
 		return nil, "error"

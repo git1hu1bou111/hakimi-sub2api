@@ -165,6 +165,14 @@ func TestValidateRejectsGrokSafetyBillingCacheRatioBelowFloor(t *testing.T) {
 	require.Contains(t, err.Error(), "cache_read_ratio_min")
 }
 
+func TestLoadAntigravityGeminiOmitIncludeThoughtsFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS", "true")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Gateway.AntigravityGeminiOmitIncludeThoughts)
+}
+
 func TestLoadGeminiSameAccountRetries(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()

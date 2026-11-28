@@ -64,7 +64,7 @@ func TestReserveInflightBalance_SkipsWhenDisabledOrSubscription(t *testing.T) {
 }
 
 func TestReserveInflightBalance_UnpricedFailOpenByDefaultFailClosedOptIn(t *testing.T) {
-	cache := newHandlerInflightCache(10)
+	cache := newHandlerInflightCache(0.99)
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
 	billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
@@ -131,7 +131,7 @@ func (m *handlerInflightCache) count() int {
 }
 
 func TestWrapUsageRecordTaskContext_HandsReservationToBillingTask(t *testing.T) {
-	cache := newHandlerInflightCache(1)
+	cache := newHandlerInflightCache(0.99)
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
 	billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
@@ -165,7 +165,7 @@ func TestWrapUsageRecordTaskContext_HandsReservationToBillingTask(t *testing.T) 
 
 // 新接入的端点（独立 web_search）：在途预留超过余额时拒绝，且不残留预留。
 func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
-	cache := newHandlerInflightCache(1.5)
+	cache := newHandlerInflightCache(0.99)
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
 	billingCache := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
@@ -180,7 +180,7 @@ func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	groupID := int64(3)
 	perK := 1000.0 // $1 per search
 	apiKey := &service.APIKey{
-		ID: 9, User: &service.User{ID: 42, Balance: 1.5}, GroupID: &groupID,
+		ID: 9, User: &service.User{ID: 42, Balance: 0.99}, GroupID: &groupID,
 		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, RateMultiplier: 1, SearchPricePer1k: &perK},
 	}
 

@@ -24,7 +24,7 @@ export default {
     successRate: '可用率',
     avgTtft: '平均首字',
     avgTtftHint: '成功的文本流式请求中，网关记录的平均首字耗时。仅统计有效的首字记录。',
-    typicalTps: '典型 TPS',
+    typicalTps: '平均 TPS',
     typicalTpsHint: '每个成功文本流式请求的输出 token 数除以请求总秒数（含首字等待），再取中位数。仅统计输出 token 数和总耗时均大于零的请求。',
     samples: '{count} 次请求',
     healthScore: '健康度',
