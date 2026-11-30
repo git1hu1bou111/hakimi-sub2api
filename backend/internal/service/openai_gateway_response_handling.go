@@ -252,6 +252,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	sawResponseFailed := false
 	terminalEventType := ""
 	responsesSemanticOutputSeen := false
+	onSemanticUpload, _ := ctx.Value(responsesUploadCommitKey{}).(func() bool)
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
@@ -300,6 +301,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				} else {
 					clientOutputStarted = true
 					lastDownstreamWriteAt = time.Now()
+					if responsesSemanticOutputSeen && onSemanticUpload != nil && onSemanticUpload() {
+						onSemanticUpload = nil
+					}
 				}
 			}
 		}
@@ -864,6 +868,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					} else {
 						clientOutputStarted = true
 						lastDownstreamWriteAt = time.Now()
+						if responsesSemanticOutputSeen && onSemanticUpload != nil && onSemanticUpload() {
+							onSemanticUpload = nil
+						}
 					}
 				}
 			}

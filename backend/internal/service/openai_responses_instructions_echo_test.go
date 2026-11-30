@@ -6,16 +6,79 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
 const instructionsEchoMarker = "UPSTREAM-ECHOED-INSTRUCTIONS"
+
+func TestResponsesCommittedInstructionsLifetime(t *testing.T) {
+	raw := `"` + strings.Repeat("a", 1024) + `"`
+	body := []byte(`{"instructions":` + raw + `,"input":"hi"}`)
+	for _, tt := range []struct {
+		name       string
+		changed    bool
+		spareBytes int64
+		canRelease bool
+	}{
+		{"unchanged drops comparison copy", false, 0, true},
+		{"changed keeps echo charged", true, int64(len(raw)), true},
+		{"full budget keeps ingress charged", true, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			limit := int64(len(body)) + tt.spareBytes
+			budget := pkghttputil.NewBodyMemoryBudget(limit)
+			ctx, finish := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			defer finish()
+			require.NoError(t, pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(body))))
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			rememberOpenAIResponsesClientInstructions(c, body)
+			upstream := body
+			if tt.changed {
+				upstream = []byte(`{"instructions":"changed"}`)
+			}
+			syncOpenAIResponsesInstructionsEcho(c, upstream)
+			released := false
+			SetResponsesBodyRelease(c, func() {
+				released = true
+				pkghttputil.FinishRequestBodyMemory(ctx)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			trackResponsesUpload(c, req, upstream)
+			_, err := io.Copy(io.Discard, req.Body)
+			require.NoError(t, err)
+			httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+			commit := withResponsesUploadCommit(ctx, c, req, func() {}).Value(responsesUploadCommitKey{}).(func() bool)
+			require.True(t, commit())
+			require.Equal(t, tt.canRelease, released)
+			comparison, _ := c.Get(openAIResponsesClientInstructionsKey)
+			require.Nil(t, comparison)
+			retained := int64(0)
+			if tt.changed {
+				require.Equal(t, raw, openAIResponsesInstructionsEchoRestoreValue(c))
+				retained = int64(len(raw))
+			}
+			if !tt.canRelease {
+				retained = int64(len(body))
+			}
+			probe, closeProbe := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			defer closeProbe()
+			require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, limit-retained))
+			require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+			SetResponsesBodyRelease(c, nil)
+			require.Empty(t, openAIResponsesInstructionsEchoRestoreValue(c))
+			finish()
+			require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, retained))
+		})
+	}
+}
 
 func instructionsEchoUpstreamSSE(echo string) string {
 	return strings.Join([]string{

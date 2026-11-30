@@ -44,7 +44,7 @@ func NewPrereadBody(body []byte) *PrereadBody {
 
 // Read 实现 io.Reader（转发给内部 bytes.Reader）。
 func (p *PrereadBody) Read(b []byte) (int, error) {
-	if p == nil {
+	if p == nil || p.reader == nil {
 		return 0, io.EOF
 	}
 	return p.reader.Read(b)
@@ -52,6 +52,15 @@ func (p *PrereadBody) Read(b []byte) (int, error) {
 
 // Close 实现 io.Closer；请求体已在内存中，无需释放资源。
 func (p *PrereadBody) Close() error { return nil }
+
+// Discard drops the bytes retained by all request copies sharing this wrapper.
+// The owning handler calls this only after the last read and possible replay.
+func (p *PrereadBody) Discard() {
+	if p != nil {
+		p.body = nil
+		p.reader = nil
+	}
+}
 
 // Bytes 返回完整的原始请求体切片。
 func (p *PrereadBody) Bytes() []byte {

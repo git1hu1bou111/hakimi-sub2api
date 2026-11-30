@@ -53,6 +53,7 @@ func TestRequestBodyMemoryRejectsOverloadAndReleasesAfterHandler(t *testing.T) {
 	w := request("/v1/responses")
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	require.Equal(t, "1", w.Header().Get("Retry-After"))
+	require.JSONEq(t, `{"error":{"type":"server_error","code":"service_unavailable","message":"网关繁忙，请稍后重试。Request body buffering capacity is exhausted; retry later"}}`, w.Body.String())
 	releaseHeld()
 	select {
 	case first := <-firstDone:

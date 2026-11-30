@@ -685,6 +685,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(pricingCtx)
 
+	// The usage worker and the policy error paths need the same fingerprint of
+	// the handler's normalized (pre-mapping) body. Cache it before releasing
+	// the input, or on first use for paths that retain the body.
+	var usageHash string
+	payloadHash := func() string {
+		if usageHash == "" {
+			usageHash = service.HashUsageRequestPayload(body)
+		}
+		return usageHash
+	}
+	firstBodyAttempt := true
 	for {
 		// Streaming Forward intentionally detaches the upstream request so usage can
 		// be drained after a disconnect. Re-check the client context before every
@@ -818,6 +829,22 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// reasoning item（含耦合的 id/summary），避免非透传上游 400 拒绝 Kiro reasoning 形态。
 		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, forwardBody, account, &passthroughFailoverState)
 		result, err := func() (*service.OpenAIForwardResult, error) {
+			if firstBodyAttempt && reqStream && !needsResponses && !imageIntent && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformOpenAI {
+				// The transport invokes this on the forwarding goroutine only once
+				// upload is finished and semantic output has been committed. A prior
+				// failed attempt may still own an upload, so retried requests retain
+				// the usual handler-lifetime reservation.
+				service.SetResponsesBodyRelease(c, func() {
+					if !trySaveResponsesCyberBlock(c, apiKey.ID, sessionHashBody) {
+						return
+					}
+					payloadHash()
+					body, sessionHashBody, forwardBody, attemptBody = nil, nil, nil, nil
+					finishResponsesInput(c.Request)
+				})
+				defer service.SetResponsesBodyRelease(c, nil)
+			}
+			firstBodyAttempt = false
 			defer func() {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
@@ -832,8 +859,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyHTTP = sessionHashBody
 		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, clientRequestedUsageFields(c, channelMapping, reqModel, ""), service.HashUsageRequestPayload(body))
-		h.recordGrokSafetyBillingIfMarked(c, apiKey, account, subscription, reqModel, clientRequestedUsageFields(c, channelMapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, clientRequestedUsageFields(c, channelMapping, reqModel, ""), payloadHash())
+		h.recordGrokSafetyBillingIfMarked(c, apiKey, account, subscription, reqModel, clientRequestedUsageFields(c, channelMapping, reqModel, ""), payloadHash())
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
 		responseLatencyMs := forwardDurationMs
@@ -853,7 +880,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			stampOpenAIRequestedReasoningEffort(res, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
+			requestPayloadHash := payloadHash()
 			inboundEndpoint := GetInboundEndpoint(c)
 			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -3862,7 +3889,7 @@ func (h *OpenAIGatewayHandler) handleForwardRequestBodyMemoryOverload(c *gin.Con
 		c.Header("Retry-After", "1")
 	}
 	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "service_unavailable",
-		"Request body buffering capacity is exhausted; retry later", streamStarted)
+		pkghttputil.RequestBodyOverloadMessage, streamStarted)
 	c.Abort()
 	return true
 }
@@ -4424,6 +4451,51 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 	return true
 }
 
+const (
+	responsesCyberBlockSnapshotKey = "sub2api.responses.cyber_session_block"
+	maxResponsesSnapshotInputBytes = 16 << 20
+)
+
+var responsesSnapshotSlots = make(chan struct{}, 2)
+
+// A policy mark can arrive after the first output, even if blocking is enabled
+// midstream. Preserve the exact hashed keys without keeping the transcript.
+// Canonicalizing a large history uses scratch memory. Bound the extra work
+// across requests; when busy the original handler keeps ownership until return.
+func trySaveResponsesCyberBlock(c *gin.Context, apiKeyID int64, body []byte) bool {
+	if len(body) > maxResponsesSnapshotInputBytes {
+		return false
+	}
+	select {
+	case responsesSnapshotSlots <- struct{}{}:
+		defer func() { <-responsesSnapshotSlots }()
+		c.Set(responsesCyberBlockSnapshotKey, buildCyberSessionBlock(apiKeyID, c, body))
+		return true
+	default:
+		return false
+	}
+}
+
+func retainedCyberSessionBlock(apiKeyID int64, c *gin.Context, body []byte) service.CyberSessionBlock {
+	if value, ok := c.Get(responsesCyberBlockSnapshotKey); ok {
+		if block, ok := value.(service.CyberSessionBlock); ok && block.APIKeyID == apiKeyID {
+			return block
+		}
+	}
+	return buildCyberSessionBlock(apiKeyID, c, body)
+}
+
+func finishResponsesInput(req *http.Request) {
+	if preread, ok := req.Body.(*pkghttputil.PrereadBody); ok {
+		preread.Discard()
+	} else if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	req.Body = http.NoBody
+	req.GetBody = nil
+	pkghttputil.FinishRequestBodyMemory(req.Context())
+}
+
 func buildCyberSessionBlock(apiKeyID int64, c *gin.Context, body []byte) service.CyberSessionBlock {
 	block := service.CyberSessionBlock{APIKeyID: apiKeyID}
 	if key := service.CyberSessionExplicitBlockKey(apiKeyID, c, body); key != "" {
@@ -4586,7 +4658,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 	}
 	cyberLogOnly := h.cyberPolicyLogOnly(c, apiKey)
 	if gwSvc != nil && apiKey != nil && !cyberLogOnly {
-		block := buildCyberSessionBlock(apiKey.ID, c, cyberBlockBody)
+		block := retainedCyberSessionBlock(apiKey.ID, c, cyberBlockBody)
 		if len(block.Keys) > 0 {
 			blockCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			gwSvc.MarkCyberSessionBlocked(blockCtx, block)

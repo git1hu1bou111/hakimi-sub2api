@@ -3,20 +3,28 @@ package httputil
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
+	"time"
 )
 
 // ErrRequestBodyMemoryBudget means this instance cannot buffer another request
 // body yet. It is transient overload, not a malformed or oversized request.
 var ErrRequestBodyMemoryBudget = errors.New("request body memory budget exhausted")
 
+// RequestBodyOverloadMessage also retains the diagnostic text used in gateway logs.
+const RequestBodyOverloadMessage = "网关繁忙，请稍后重试。Request body buffering capacity is exhausted; retry later"
+
 // BodyMemoryBudget bounds buffered ingress allocations across requests. It
 // counts chunks, their contiguous copy, decoded output and the decoder window;
 // it is not a bound on the application's total heap or protocol conversion.
 type BodyMemoryBudget struct {
-	mu    sync.Mutex
-	limit int64
-	used  int64
+	mu            sync.Mutex
+	limit         int64
+	used          int64
+	earlyReleases uint64
+	earlyBytes    uint64
+	lastSample    time.Time
 }
 
 func NewBodyMemoryBudget(limit int64) *BodyMemoryBudget {
@@ -33,7 +41,7 @@ type bodyMemoryReservation struct {
 type bodyMemoryReservationKey struct{}
 
 // WithRequestBodyMemoryBudget retains final body reservations until the HTTP
-// handler returns, including while a buffered request waits for a user slot.
+// handler returns or explicitly finishes using its input, including any retries.
 // Read/decode/normalize helpers release temporary allocations when no longer
 // owned. No goroutines or wait queue are created on exhaustion.
 func WithRequestBodyMemoryBudget(ctx context.Context, budget *BodyMemoryBudget) (context.Context, func()) {
@@ -42,6 +50,35 @@ func WithRequestBodyMemoryBudget(ctx context.Context, budget *BodyMemoryBudget) 
 	}
 	r := &bodyMemoryReservation{budget: budget}
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
+}
+
+// FinishRequestBodyMemory gives back this reservation after the last consumer
+// has dropped the request body. Child scopes retain their own reservations.
+// The middleware's deferred cleanup remains safe after an early finish.
+func FinishRequestBodyMemory(ctx context.Context) {
+	r, _ := ctx.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	if r == nil {
+		return
+	}
+	n := r.returnBytes()
+	if n == 0 {
+		return
+	}
+
+	// Sample once a minute per instance, independent of the number of streams.
+	b := r.budget
+	b.mu.Lock()
+	b.earlyReleases++
+	b.earlyBytes += uint64(n)
+	if time.Since(b.lastSample) < time.Minute {
+		b.mu.Unlock()
+		return
+	}
+	b.lastSample = time.Now()
+	used, limit, releases, freed := b.used, b.limit, b.earlyReleases, b.earlyBytes
+	b.mu.Unlock()
+	slog.Info("gateway.request_body_budget_sample", "used_bytes", used, "limit_bytes", limit,
+		"early_releases_total", releases, "early_bytes_total", freed)
 }
 
 // WithRequestBodyMemoryScope opens a nested reservation on the request's budget
@@ -105,17 +142,21 @@ func DetachRequestBodyMemory(ctx context.Context, n int64) (context.Context, fun
 	return detached, release, nil
 }
 
-func (r *bodyMemoryReservation) release() {
+func (r *bodyMemoryReservation) release() { r.returnBytes() }
+
+func (r *bodyMemoryReservation) returnBytes() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return
+		return 0
 	}
 	r.closed = true
 	r.budget.mu.Lock()
 	r.budget.used -= r.bytes
 	r.budget.mu.Unlock()
+	n := r.bytes
 	r.bytes = 0
+	return n
 }
 
 // ReserveRequestBodyMemory reserves n bytes before allocating another buffered

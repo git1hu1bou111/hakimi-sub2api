@@ -2,9 +2,11 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -106,6 +108,24 @@ func openAIResponsesInstructionsEchoRestoreValue(c *gin.Context) string {
 	}
 	restore, _ := stored.(string)
 	return restore
+}
+
+// Once semantic output commits, the comparison copy cannot be used by another
+// upstream attempt. Only the exact value needed by later echo events survives.
+func keepCommittedResponsesInstructions(ctx context.Context, c *gin.Context) (func(), bool) {
+	c.Set(openAIResponsesClientInstructionsKey, nil)
+	restore := openAIResponsesInstructionsEchoRestoreValue(c)
+	if restore == "" || restore == "null" {
+		return nil, true
+	}
+	echoCtx, release := pkghttputil.WithRequestBodyMemoryScope(ctx)
+	// If no separate reservation fits, keep the original ingress charge until
+	// Forward returns. In both cases remove the echo when the final event is done.
+	err := pkghttputil.ReserveRequestBodyMemory(echoCtx, int64(len(restore)))
+	return func() {
+		c.Set(openAIResponsesInstructionsEchoRestoreKey, "")
+		release()
+	}, err == nil
 }
 
 func restoreOpenAIResponsesInstructionsAtPath(data []byte, path, restore string) []byte {

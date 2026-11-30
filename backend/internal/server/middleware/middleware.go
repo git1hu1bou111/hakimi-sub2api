@@ -127,8 +127,12 @@ func GoogleErrorWriter(c *gin.Context, status int, message string) {
 	})
 }
 
-// OpenAIErrorWriter 按 OpenAI API 规范输出模型级错误（model_not_found）。
+// OpenAIErrorWriter writes errors for model restrictions and temporary gateway overload.
 func OpenAIErrorWriter(c *gin.Context, status int, message string) {
+	if status == http.StatusServiceUnavailable {
+		c.JSON(status, gin.H{"error": gin.H{"type": "server_error", "code": "service_unavailable", "message": message}})
+		return
+	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"message": message,
