@@ -79,8 +79,8 @@ func TestIntelligenceGroupFailover(t *testing.T) {
 		{"error_wrong_then_pass", []string{"red", "yellow", "green"}, "green", 3},
 		{"does_not_stop_at_old_three_retry_limit", []string{"red", "yellow", "red", "yellow", "green"}, "green", 5},
 		{"all_wrong", []string{"yellow", "yellow", "yellow"}, "yellow", 3},
-		{"all_transport_errors", []string{"red", "red"}, "yellow", 2},
-		{"mixed_failures", []string{"red", "yellow", "red"}, "yellow", 3},
+		{"all_transport_errors", []string{"red", "red"}, "red", 2},
+		{"mixed_failures", []string{"red", "yellow", "red"}, "red", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			accounts := make([]Account, len(tc.statuses))

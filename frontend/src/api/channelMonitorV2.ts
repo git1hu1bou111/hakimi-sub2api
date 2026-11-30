@@ -181,6 +181,7 @@ export interface IntelligencePoint {
   checked_at: string
   status: IntelligenceStatus
   latency_ms: number
+  detail?: string
 }
 export interface IntelligenceUptime {
   model: string

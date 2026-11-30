@@ -12,13 +12,13 @@ import (
 // tried. Only failures are remembered: any success immediately ends the sweep.
 type intelligenceGroupSweep struct {
 	started time.Time
-	failed  map[int64]struct{}
+	failed  map[int64]string // answer_mismatch, unavailable, or timeout
 }
 
 func (s *intelligenceGroupSweep) run(ctx context.Context, accounts []Account, timeout time.Duration, probe func(context.Context, *Account) IntelligencePoint) (IntelligencePoint, bool) {
 	now := time.Now()
 	if s.failed == nil || now.Sub(s.started) >= IntelligenceSlots*IntelligenceInterval {
-		s.started, s.failed = now, make(map[int64]struct{})
+		s.started, s.failed = now, make(map[int64]string)
 	}
 	current := make(map[int64]struct{}, len(accounts))
 	for _, a := range accounts {
@@ -50,18 +50,38 @@ func (s *intelligenceGroupSweep) run(ctx context.Context, accounts []Account, ti
 			return IntelligencePoint{}, false
 		}
 		if attemptErr != nil {
-			point.Status = "red"
+			point.Status, point.Detail = "red", "timeout"
 		}
 		if point.Status == "green" {
 			return finish("green", fmt.Sprintf("account_%d_answer_21_after_%d_accounts", accounts[i].ID, len(s.failed)+1))
 		}
-		if point.Status == "red" || point.Status == "yellow" {
-			s.failed[accounts[i].ID] = struct{}{}
+		switch point.Status {
+		case "yellow":
+			s.failed[accounts[i].ID] = "answer_mismatch"
+		case "red":
+			if point.Detail == "timeout" {
+				s.failed[accounts[i].ID] = "timeout"
+			} else {
+				s.failed[accounts[i].ID] = "unavailable"
+			}
 		}
 		// Busy, removed or newly disabled accounts return unknown, not a failed
 		// candy answer. Other candidates can still establish a green result.
 	}
 	if len(current) > 0 && len(s.failed) == len(current) {
+		// A transport failure does not establish how that account answered.
+		detail := ""
+		for _, reason := range s.failed {
+			if reason == "timeout" {
+				return finish("red", "timeout")
+			}
+			if reason == "unavailable" {
+				detail = reason
+			}
+		}
+		if detail != "" {
+			return finish("red", detail)
+		}
 		return finish("yellow", fmt.Sprintf("all_%d_schedulable_accounts_failed", len(current)))
 	}
 	return IntelligencePoint{}, false
@@ -79,12 +99,10 @@ func intelligenceAccountInGroup(account *Account, groupID int64) bool {
 	return false
 }
 
-func (s *ChannelMonitorIntelligence) probeGroupAccounts(parent context.Context, group IntelligenceGroup) (IntelligencePoint, bool) {
+func (s *ChannelMonitorIntelligence) probeGroupAccounts(ctx context.Context, group IntelligenceGroup) (IntelligencePoint, bool) {
 	if s.accountTest == nil || s.accountTest.accountRepo == nil || s.accountTest.openaiGatewayService == nil || s.keys == nil {
 		return IntelligencePoint{}, false
 	}
-	ctx, cancel := context.WithTimeout(parent, IntelligenceProbeBudget)
-	defer cancel()
 	credential, err := s.resolveKey(ctx, group)
 	if err != nil {
 		slog.Warn("intelligence group sweep: credential unavailable", "group_id", group.ID)

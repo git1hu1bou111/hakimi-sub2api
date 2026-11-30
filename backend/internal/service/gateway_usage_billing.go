@@ -582,6 +582,14 @@ func detachedBillingContext(ctx context.Context) (context.Context, context.Cance
 	return context.WithTimeout(base, postUsageBillingTimeout)
 }
 
+type intelligenceProbeDeadlineKey struct{}
+
+// Internal probes have no client usage to drain. Their upstream request must
+// stop when the monitor's attempt expires, including while reading the body.
+func withIntelligenceProbeDeadline(ctx context.Context) context.Context {
+	return context.WithValue(ctx, intelligenceProbeDeadlineKey{}, true)
+}
+
 func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		return context.Background(), func() {}
@@ -589,12 +597,15 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 	if !stream {
 		return ctx, func() {}
 	}
-	return pkghttputil.DetachUpstreamContext(ctx), func() {}
+	return detachUpstreamContext(ctx)
 }
 
 func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		return context.Background(), func() {}
+	}
+	if ctx.Value(intelligenceProbeDeadlineKey{}) == true {
+		return ctx, func() {}
 	}
 	return pkghttputil.DetachUpstreamContext(ctx, drainTimeout...), func() {}
 }

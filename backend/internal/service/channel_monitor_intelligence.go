@@ -100,14 +100,19 @@ type ChannelMonitorIntelligence struct {
 	startOnce   sync.Once
 	stopOnce    sync.Once
 	accountTest *AccountTestService
-	groupSweeps sync.Map // group ID -> *intelligenceGroupSweep; tick never overlaps
+	groupSweeps sync.Map // group ID -> *intelligenceGroupSweep
+
+	groupMu             sync.Mutex
+	runningGroups       map[int64]bool
+	lastDispatchedGroup int64
 }
 
 func NewChannelMonitorIntelligence(repo IntelligenceRepository, v2 ChannelMonitorV2Repository, keys *APIKeyService, settings channelMonitorRuntimeReader, db *sql.DB, endpoint string) *ChannelMonitorIntelligence {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ChannelMonitorIntelligence{
 		repo: repo, v2: v2, keys: keys, settings: settings, db: db,
-		endpoint: strings.TrimRight(endpoint, "/") + "/v1/responses",
+		runningGroups: make(map[int64]bool),
+		endpoint:      strings.TrimRight(endpoint, "/") + "/v1/responses",
 		client: &http.Client{
 			Timeout: IntelligenceTimeout,
 			// Never forward a group credential through an HTTP redirect.
@@ -161,11 +166,11 @@ func (s *ChannelMonitorIntelligence) Stop() {
 }
 
 func (s *ChannelMonitorIntelligence) tick() {
-	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(s.ctx).PassiveAggregationAllowed() {
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(ctx).PassiveAggregationAllowed() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
-	defer cancel()
 	cfg, err := s.v2.GetConfig(ctx)
 	if err != nil || cfg == nil || !cfg.Enabled {
 		return
@@ -179,61 +184,93 @@ func (s *ChannelMonitorIntelligence) tick() {
 	if !enabled {
 		return
 	}
-	release, acquired := tryAcquireSingletonLeaderLock(ctx, nil, s.db, "channel-monitor-intelligence", s.owner, 3*time.Minute)
-	if !acquired {
-		return
-	}
-	if release != nil {
-		defer release()
-	}
 	groups, err := s.repo.ListGroups(ctx, cfg.GroupIDs)
 	if err != nil {
 		slog.Warn("intelligence monitor: list groups failed")
 		return
 	}
-	// Bounded concurrency; no overlap per group, including across replicas.
-	sem := make(chan struct{}, intelligenceConcurrency)
-	var wg sync.WaitGroup
 	round := time.Now().UTC()
-	for _, group := range groups {
-		last, err := s.repo.Latest(ctx, group.ID)
-		if err != nil {
-			continue
+	s.dispatchGroups(groups, round, s.runGroup)
+	if round.Minute() == 0 {
+		if err := s.repo.Prune(ctx, round.Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
+			slog.Warn("intelligence monitor: history cleanup failed")
 		}
-		if !intelligenceProbeDue(last, round) {
-			continue
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
-			return
-		}
-		wg.Add(1)
-		go func(g IntelligenceGroup) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			point, complete := s.probeGroupAccounts(ctx, g)
-			if !complete {
-				return // A partial sweep is not evidence that every account failed.
-			}
-			if s.ctx.Err() != nil {
-				return
-			} // shutdown is not a channel failure
-			if strings.Contains(point.Detail, "_after_retry_") {
-				slog.Info("intelligence monitor: retry completed", "group_id", g.ID, "status", point.Status, "detail", point.Detail, "latency_ms", point.LatencyMs)
-			}
-			// The HTTP timeout must not cancel persistence of a red result.
-			saveCtx, done := context.WithTimeout(s.ctx, 5*time.Second)
-			defer done()
-			if err := s.repo.Save(saveCtx, g.ID, point); err != nil {
-				slog.Warn("intelligence monitor: save failed", "group_id", g.ID)
-			}
-		}(group)
 	}
-	wg.Wait()
-	if err := s.repo.Prune(ctx, time.Now().Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
-		slog.Warn("intelligence monitor: history cleanup failed")
+}
+
+// Dispatch returns immediately. A busy group keeps only its own place until
+// its request exits. Resume after the last admitted group if capacity is full.
+func (s *ChannelMonitorIntelligence) dispatchGroups(groups []IntelligenceGroup, round time.Time, run func(IntelligenceGroup, time.Time)) {
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
+	start := 0
+	for i, group := range groups {
+		if group.ID == s.lastDispatchedGroup {
+			start = (i + 1) % len(groups)
+			break
+		}
+	}
+	for i := range groups {
+		if len(s.runningGroups) >= intelligenceConcurrency || s.ctx.Err() != nil {
+			break
+		}
+		group := groups[(start+i)%len(groups)]
+		if s.runningGroups[group.ID] {
+			continue
+		}
+		s.runningGroups[group.ID] = true
+		s.lastDispatchedGroup = group.ID
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer func() {
+				s.groupMu.Lock()
+				delete(s.runningGroups, group.ID)
+				s.groupMu.Unlock()
+			}()
+			run(group, round)
+		}()
+	}
+}
+
+func (s *ChannelMonitorIntelligence) runGroup(group IntelligenceGroup, round time.Time) {
+	ctx, cancel := context.WithTimeout(s.ctx, IntelligenceProbeBudget)
+	defer cancel()
+	s.checkGroup(ctx, group, round, s.probeGroupAccounts)
+}
+
+func (s *ChannelMonitorIntelligence) checkGroup(ctx context.Context, group IntelligenceGroup, round time.Time, probe func(context.Context, IntelligenceGroup) (IntelligencePoint, bool)) {
+	lock := "channel-monitor-intelligence-group:" + strconv.FormatInt(group.ID, 10)
+	release, acquired := tryAcquireSingletonLeaderLock(ctx, nil, s.db, lock, s.owner, 2*time.Minute)
+	if !acquired {
+		return
+	}
+	defer release()
+
+	// Check the last recorded minute while holding the cross-replica group lock.
+	last, err := s.repo.Latest(ctx, group.ID)
+	if err != nil || !intelligenceProbeDue(last, round) {
+		return
+	}
+	started := time.Now()
+	point, complete := probe(ctx, group)
+	if s.ctx.Err() != nil {
+		return
+	}
+	if !complete || ctx.Err() != nil {
+		point = IntelligencePoint{Status: "red", Detail: "unavailable"}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			point.Detail = "timeout"
+		}
+	}
+	// Associate late results with the minute that launched the probe. Its
+	// duration is that attempt's wall time, even for a resumed account sweep.
+	point.CheckedAt = round
+	point.LatencyMs = int(time.Since(started).Milliseconds())
+	saveCtx, done := context.WithTimeout(s.ctx, 5*time.Second)
+	defer done()
+	if err := s.repo.Save(saveCtx, group.ID, point); err != nil {
+		slog.Warn("intelligence monitor: save failed", "group_id", group.ID)
 	}
 }
 
@@ -453,6 +490,7 @@ func (s *ChannelMonitorIntelligence) probeAccountOnce(ctx context.Context, accou
 }
 
 func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(ctx context.Context, account *Account, key *APIKey, model string) (IntelligencePoint, time.Duration) {
+	ctx = withIntelligenceProbeDeadline(ctx)
 	point := IntelligencePoint{Status: "red", Detail: "response_error"}
 	if s.accountTest == nil || s.accountTest.openaiGatewayService == nil {
 		point.Detail = "request_error"
@@ -465,6 +503,7 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(ctx context.Context
 	})
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload)).WithContext(ctx)
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.Header.Set("User-Agent", "sub2api-intelligence-uptime/1.0")

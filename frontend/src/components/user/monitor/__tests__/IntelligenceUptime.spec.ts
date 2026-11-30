@@ -3,157 +3,116 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import IntelligenceUptime from '../IntelligenceUptime.vue'
 import ChannelMonitorV3Card from '../ChannelMonitorV3Card.vue'
 import { passiveTimelineWindow } from '../passiveTimeline'
-import type { IntelligenceStatus, IntelligenceUptime as Uptime, MonitorMatrixRow } from '@/api/channelMonitorV2'
+import type { IntelligencePoint, IntelligenceUptime as Uptime, MonitorMatrixRow } from '@/api/channelMonitorV2'
 
 vi.mock('vue-i18n', async importOriginal => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
   useI18n: () => ({ t: (key: string) => key, locale: { value: 'zh-CN' } }),
 }))
 
+const start = Date.parse('2026-09-25T00:00:00Z')
+function sample(offset: number, status: IntelligencePoint['status'], detail?: string): IntelligencePoint {
+  return { checked_at: new Date(start + offset * 60_000 + 10_000).toISOString(), status, detail, latency_ms: 1200 }
+}
+function history(points: IntelligencePoint[] = []): Uptime {
+  return { model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 90,
+    status: 'green', window_start: new Date(start).toISOString(), bucket_seconds: 60, window_points: 60, points }
+}
+
 describe('Intelligence uptime', () => {
-  beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-09-25T01:00:00Z')) })
+  beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(start + 59 * 60_000 + 30_000) })
   afterEach(() => vi.restoreAllMocks())
+
   it.each([false, true])('uses group failure wording only for group cards (compact=%s)', compact => {
-    const wrapper = mount(IntelligenceUptime, { props: {
-      compact,
-      uptime: { model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60,
-        timeout_seconds: 30, status: 'yellow', points: [
-          { checked_at: '2026-09-25T00:59:10Z', status: 'yellow', latency_ms: 1000 },
-        ] },
-    } })
+    const wrapper = mount(IntelligenceUptime, { props: { compact, uptime: history([sample(59, 'yellow')]) } })
     expect(wrapper.get('[role="status"]').text()).toContain(compact ? 'intelligence.yellow' : 'intelligence.groupYellow')
     expect(wrapper.text().includes('intelligence.groupLegend')).toBe(!compact)
   })
-  it('defaults to a 60-minute window and fits all real minute records', () => {
-    const wrapper = mount(IntelligenceUptime, { props: {
-      uptime: { model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60,
-        timeout_seconds: 30, status: 'green',
-        points: Array.from({ length: 60 }, (_, minute) => ({
-          checked_at: `2026-09-25T00:${String(minute).padStart(2, '0')}:10Z`,
-          status: 'green' as const, latency_ms: 1000,
-        })),
-      },
-    } })
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(60)
+
+  it('shows 60 chronological minutes with distinct timings for gaps and checks', () => {
+    const uptime = history([sample(59, 'green'), sample(2, 'yellow'), sample(11, 'red', 'timeout'),
+      sample(13, 'red', 'unavailable'), sample(14, 'red'), sample(-1, 'green'), sample(60, 'yellow')])
+    const wrapper = mount(IntelligenceUptime, { props: { uptime } })
+    const bars = wrapper.findAll('[role="img"]')
+    expect(bars).toHaveLength(60)
     expect(wrapper.get('.grid').attributes('style')).toContain('repeat(60, minmax(0, 1fr))')
     expect(wrapper.get('.grid').classes()).toContain('gap-px')
+    expect(bars[2].classes()).toContain('bg-amber-400')
+    expect(bars[59].classes()).toContain('bg-emerald-500')
+    expect(bars[11].attributes('title')).toContain('intelligence.timeout')
+    expect(bars[13].attributes('title')).toContain('intelligence.unavailable')
+    expect(bars[14].attributes('title')).toContain('intelligence.unavailable')
+    expect(bars[1].attributes('title')).toContain('intelligence.noRecord')
+    expect(bars[0].attributes('aria-label')).not.toBe(bars[1].attributes('aria-label'))
+    expect(bars[11].attributes('aria-label')).toBe(bars[11].attributes('title'))
+    expect(bars.filter(bar => bar.classes().includes('bg-gray-200'))).toHaveLength(55)
   })
 
-  it('keeps intelligence length separate from the passive 18-slot card', () => {
-    const row = { platform: 'openai', group_id: 7, group_name: 'Example', metrics: { cache_rate: 0, error_rate: 0, ttft: { p50_ms: null } }, health: { overall: 'unknown' }, buckets: [] } as unknown as MonitorMatrixRow
-    const wrapper = mount(ChannelMonitorV3Card, { props: { row, countdownSeconds: 60, timelineWindow: passiveTimelineWindow('90m', undefined, Date.now()) },
-      global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } } })
-    expect(wrapper.getComponent(IntelligenceUptime).props('length')).toBe(60)
+  it('lets keyboard users explore the minute grid with one tab stop per group', async () => {
+    const wrapper = mount(IntelligenceUptime, { props: { uptime: history() }, attachTo: document.body })
+    try {
+      const bars = wrapper.findAll('[role="img"]')
+      expect(wrapper.findAll('[tabindex="0"]')).toHaveLength(1)
+      const last = bars[59].element as HTMLElement
+      last.focus()
+      await bars[59].trigger('keydown', { key: 'ArrowLeft' })
+      expect(document.activeElement).toBe(bars[58].element)
+      await bars[58].trigger('keydown', { key: 'Home' })
+      expect(document.activeElement).toBe(bars[0].element)
+      expect(bars[0].attributes('tabindex')).toBe('0')
+    } finally {
+      wrapper.unmount()
+    }
   })
-  it.each(['green', 'yellow', 'red', 'stale'] as IntelligenceStatus[])('renders %s with no fabricated history', (status) => {
-    const wrapper = mount(IntelligenceUptime, { props: {
-      uptime: { model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30, status: status as IntelligenceStatus, points: [] },
-    } })
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
-    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-gray-200')
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(0)
-    expect(wrapper.text()).toContain('channelMonitorV3.intelligence.noData')
-    expect(wrapper.text()).toContain('gpt-6-astra')
-  })
-  it('hides missing intervals and expands real samples across the row', () => {
-    const wrapper = mount(IntelligenceUptime, { props: {
-      length: 3,
-      coverage: { requested_start: '2026-09-25T00:00:00Z', bucket_seconds: 300 } as never,
-      uptime: { model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30, status: 'yellow',
-        points: [{ checked_at: '2026-09-25T00:06:00Z', status: 'yellow', latency_ms: 1234 }] },
+
+  it('gives older responses without a group window their own minute grid', () => {
+    const wrapper = mount(IntelligenceUptime, { props: { length: 3,
+      coverage: { requested_start: '2026-08-25T00:00:00Z', bucket_seconds: 86400 } as never,
+      uptime: { ...history([sample(20, 'green')]), window_start: undefined, window_points: undefined },
     } })
     const bars = wrapper.findAll('[role="img"]')
-    expect(bars).toHaveLength(1)
-    expect(bars[0].classes()).toContain('bg-amber-400')
-    expect(bars[0].attributes('aria-label')).toContain('1.2s')
-    expect(wrapper.get('.grid').attributes('style')).toContain('repeat(1, minmax(0, 1fr))')
+    expect(bars).toHaveLength(60)
+    expect(bars[20].classes()).toContain('bg-emerald-500')
   })
-  it.each(['openai', 'anthropic', 'grok', 'gemini'])('only adds the row to OpenAI cards (%s)', platform => {
+
+  it('keeps old account behavior, omitting gaps and technical errors in compact mode', () => {
+    const wrapper = mount(IntelligenceUptime, { props: { compact: true,
+      uptime: { ...history([sample(59, 'red', 'timeout'), sample(12, 'yellow'), sample(1, 'green')]), status: 'red' },
+    } })
+    const bars = wrapper.findAll('[role="img"]')
+    expect(bars).toHaveLength(2)
+    expect(bars[0].classes()).toContain('bg-emerald-500')
+    expect(bars[1].classes()).toContain('bg-amber-400')
+    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+  })
+
+  it('takes the most recent recorded outcome and expires old judgments', async () => {
+    const wrapper = mount(IntelligenceUptime, { props: { uptime: history([sample(35, 'green')]) } })
+    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+    await wrapper.setProps({ uptime: { ...history([sample(57, 'green'), sample(59, 'red', 'timeout')]), status: 'red' } })
+    expect(wrapper.get('[role="status"]').text()).toContain('timeout')
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-slate-400')
+    await wrapper.setProps({ uptime: history([]) })
+    expect(wrapper.findAll('[role="img"]')).toHaveLength(60)
+    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+  })
+
+  it('moves an observation to its correct minute after refresh and drops expired ones', async () => {
+    const uptime = history([sample(0, 'green'), sample(58, 'yellow')])
+    const wrapper = mount(IntelligenceUptime, { props: { uptime } })
+    await wrapper.setProps({ uptime: { ...uptime, window_start: new Date(start + 60_000).toISOString() } })
+    const bars = wrapper.findAll('[role="img"]')
+    expect(bars).toHaveLength(60)
+    expect(bars.every(bar => !bar.classes().includes('bg-emerald-500'))).toBe(true)
+    expect(bars[57].classes()).toContain('bg-amber-400')
+    expect(bars[59].attributes('title')).toContain('intelligence.noRecord')
+  })
+
+  it.each(['openai', 'anthropic', 'grok', 'gemini'])('only adds the independent group timeline to OpenAI cards (%s)', platform => {
     const row = { platform, group_id: 7, group_name: 'Example', metrics: { cache_rate: 0, error_rate: 0, ttft: { p50_ms: null } }, health: { overall: 'unknown' }, buckets: [] } as unknown as MonitorMatrixRow
     const wrapper = mount(ChannelMonitorV3Card, { props: { row, countdownSeconds: 60, timelineWindow: passiveTimelineWindow('90m', undefined, Date.now()) },
-      global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true, IntelligenceUptime: true } } })
+      global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } } })
     expect(wrapper.findComponent(IntelligenceUptime).exists()).toBe(platform === 'openai')
-  })
-  it('uses independent one-minute bars instead of passive monitor buckets', () => {
-    const wrapper = mount(IntelligenceUptime, { props: {
-      length: 30,
-      coverage: { requested_start: '2026-08-25T00:00:00Z', bucket_seconds: 86400 } as never,
-      uptime: {
-        model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-        status: 'green', window_start: '2026-09-25T00:00:00Z', bucket_seconds: 60, window_points: 60,
-        points: [
-          { checked_at: '2026-09-25T00:00:10Z', status: 'red', latency_ms: 1000 },
-          { checked_at: '2026-09-25T00:01:10Z', status: 'yellow', latency_ms: 1000 },
-          { checked_at: '2026-09-25T00:02:10Z', status: 'green', latency_ms: 1000 },
-        ],
-      },
-    } })
-    const bars = wrapper.findAll('[role="img"]')
-    expect(bars).toHaveLength(2)
-    expect(bars[0].classes()).toContain('bg-amber-400')
-    expect(bars[1].classes()).toContain('bg-emerald-500')
-    expect(wrapper.get('.grid').attributes('style')).toContain('repeat(2, minmax(0, 1fr))')
-    expect(wrapper.text()).toContain('channelMonitorV3.intelligence.window')
-  })
-  it('compacts gaps chronologically without inventing or duplicating samples', () => {
-    const uptime: Uptime = {
-      model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-      status: 'green', window_start: '2026-09-25T00:00:00Z', bucket_seconds: 60, window_points: 60,
-      points: [
-        { checked_at: '2026-09-25T00:59:10Z', status: 'green', latency_ms: 3000 },
-        { checked_at: '2026-09-25T00:02:10Z', status: 'yellow', latency_ms: 2000 },
-        { checked_at: '2026-09-25T00:04:10Z', status: 'unknown', latency_ms: 0 },
-        { checked_at: '2026-09-24T23:59:10Z', status: 'red', latency_ms: 1000 },
-        { checked_at: '2026-09-25T01:00:10Z', status: 'red', latency_ms: 1000 },
-      ],
-    }
-    const wrapper = mount(IntelligenceUptime, { props: { uptime } })
-    const bars = wrapper.findAll('[role="img"]')
-    expect(bars).toHaveLength(2)
-    expect(bars[0].classes()).toContain('bg-amber-400')
-    expect(bars[1].classes()).toContain('bg-emerald-500')
-    expect(bars.every(bar => !bar.classes().includes('bg-gray-200'))).toBe(true)
-    expect(wrapper.get('.grid').attributes('style')).toContain('repeat(2, minmax(0, 1fr))')
-  })
-  it('does not present errors as answer judgments', () => {
-    const wrapper = mount(IntelligenceUptime, { props: { uptime: {
-      model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-      status: 'red', points: [{ checked_at: '2026-09-25T00:00:00Z', status: 'red', latency_ms: 55000 }],
-    } } })
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(0)
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
-    expect(wrapper.get('[role="status"] i').classes()).not.toContain('bg-red-500')
-  })
-  it('keeps a previous green bar but not a green current state after a failed probe', () => {
-    const wrapper = mount(IntelligenceUptime, { props: { uptime: {
-      model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-      status: 'red', points: [{ checked_at: '2026-09-25T00:59:00Z', status: 'green', latency_ms: 500 }],
-    } } })
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(1)
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
-  })
-  it('does not present an old successful sample as current health', () => {
-    const wrapper = mount(IntelligenceUptime, { props: { uptime: {
-      model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-      status: 'red', points: [{ checked_at: '2026-09-25T00:30:00Z', status: 'green', latency_ms: 500 }],
-    } } })
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(1)
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
-  })
-  it('expands as actual results arrive and removes expired samples on refresh', async () => {
-    const uptime: Uptime = {
-      model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60, timeout_seconds: 30,
-      status: 'unknown', window_start: '2026-09-25T00:00:00Z', bucket_seconds: 60, window_points: 60, points: [],
-    }
-    const wrapper = mount(IntelligenceUptime, { props: { uptime } })
-    expect(wrapper.find('.grid').exists()).toBe(false)
-    await wrapper.setProps({ uptime: { ...uptime, status: 'green', points: [
-      { checked_at: '2026-09-25T00:00:10Z', status: 'green', latency_ms: 1000 },
-    ] } })
-    expect(wrapper.findAll('[role="img"]')).toHaveLength(1)
-    expect(wrapper.text()).not.toContain('channelMonitorV3.intelligence.noData')
-    await wrapper.setProps({ uptime: { ...wrapper.props('uptime'), window_start: '2026-09-25T00:01:00Z' } })
-    expect(wrapper.find('.grid').exists()).toBe(false)
-    expect(wrapper.text()).toContain('channelMonitorV3.intelligence.noData')
+    if (platform === 'openai') expect(wrapper.getComponent(IntelligenceUptime).findAll('[role="img"]')).toHaveLength(60)
   })
 })

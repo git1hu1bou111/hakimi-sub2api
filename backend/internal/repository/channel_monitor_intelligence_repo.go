@@ -99,7 +99,10 @@ func (r *intelligenceRepository) History(ctx context.Context, ids []int64, start
 	// remains the latest actual sample (not a fabricated historical timestamp).
 	rows, err := r.db.QueryContext(ctx, `SELECT group_id,MAX(checked_at),
 		CASE MAX(CASE status WHEN 'red' THEN 3 WHEN 'yellow' THEN 2 ELSE 1 END)
-			WHEN 3 THEN 'red' WHEN 2 THEN 'yellow' ELSE 'green' END, MAX(latency_ms)
+			WHEN 3 THEN 'red' WHEN 2 THEN 'yellow' ELSE 'green' END, MAX(latency_ms),
+			CASE WHEN BOOL_OR(status='red' AND detail='timeout') THEN 'timeout'
+				WHEN BOOL_OR(status='red' AND detail='unavailable') THEN 'unavailable'
+				ELSE '' END
 		FROM channel_monitor_intelligence_history WHERE group_id=ANY($1) AND checked_at>=$2 AND checked_at<$3
 		GROUP BY group_id,FLOOR(EXTRACT(EPOCH FROM checked_at)/$4) ORDER BY group_id,MAX(checked_at)`,
 		pq.Array(ids), start, end, int64(bucket.Seconds()))
@@ -111,7 +114,7 @@ func (r *intelligenceRepository) History(ctx context.Context, ids []int64, start
 	for rows.Next() {
 		var id int64
 		var p service.IntelligencePoint
-		if err := rows.Scan(&id, &p.CheckedAt, &p.Status, &p.LatencyMs); err != nil {
+		if err := rows.Scan(&id, &p.CheckedAt, &p.Status, &p.LatencyMs, &p.Detail); err != nil {
 			return nil, err
 		}
 		out[id] = append(out[id], p)
