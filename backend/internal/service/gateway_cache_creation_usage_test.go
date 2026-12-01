@@ -663,13 +663,23 @@ func TestAnthropicCacheOnlyBufferedSSEUsage(t *testing.T) {
 					case "responses":
 						var result *ForwardResult
 						result, err = (&GatewayService{}).handleResponsesBufferedStreamingResponse(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
-						require.NotNil(t, result)
-						aggregate = result.Usage.CacheCreationInputTokens
+						if terminal == "eof" && test.wantAggregate == 0 {
+							// This cache-only fixture ended with an authoritative zero
+							// meter. Failure must not create a zero-cost partial bill.
+							require.Nil(t, result)
+						} else {
+							require.NotNil(t, result)
+							aggregate = result.Usage.CacheCreationInputTokens
+						}
 					case "chat":
 						var result *ForwardResult
 						result, err = (&GatewayService{}).handleCCBufferedFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
-						require.NotNil(t, result)
-						aggregate = result.Usage.CacheCreationInputTokens
+						if terminal == "eof" && test.wantAggregate == 0 {
+							require.Nil(t, result)
+						} else {
+							require.NotNil(t, result)
+							aggregate = result.Usage.CacheCreationInputTokens
+						}
 					case "native responses":
 						var result *OpenAIForwardResult
 						result, err = (&OpenAIGatewayService{}).handleResponsesBufferedFromNativeAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(), apicompat.ResponsesClientToolMapping{})

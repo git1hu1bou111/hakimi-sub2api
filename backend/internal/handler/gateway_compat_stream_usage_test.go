@@ -203,7 +203,7 @@ func TestGatewayCompatibilityHandlers_IdleBeforeAnyEventWritesStreamError(t *tes
 	}
 }
 
-func TestGatewayCompatibilityHandlers_UpstreamErrorEventAfterOutputIsNotBilled(t *testing.T) {
+func TestGatewayCompatibilityHandlers_UpstreamErrorAfterOutputSettlesMeteredUsageOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstreamError := "event: error\n" + `data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
 	for _, endpoint := range []string{"chat/completions", "responses"} {
@@ -222,7 +222,19 @@ func TestGatewayCompatibilityHandlers_UpstreamErrorEventAfterOutputIsNotBilled(t
 
 			run.billingRepo.mu.Lock()
 			defer run.billingRepo.mu.Unlock()
-			require.Empty(t, run.billingRepo.commands, "an upstream error event is not billed while the client is online")
+			require.Len(t, run.billingRepo.commands, 1, "metered partial usage must be settled exactly once")
+			command := run.billingRepo.commands[0]
+			require.Equal(t, 12, command.InputTokens)
+			require.Equal(t, 1, command.OutputTokens)
+			require.Zero(t, command.CacheReadTokens)
+			require.Zero(t, command.CacheCreationTokens)
+			require.Len(t, run.usageRepo.created, 1, "record one partial usage log without a duplicate charge")
+			usageLog := <-run.usageRepo.created
+			require.Equal(t, 12, usageLog.InputTokens)
+			require.Equal(t, 1, usageLog.OutputTokens)
+			require.Zero(t, usageLog.CacheReadTokens)
+			require.Zero(t, usageLog.CacheCreationTokens)
+			require.Equal(t, command.RequestID, usageLog.RequestID)
 			require.Empty(t, run.usageRepo.created)
 		})
 	}

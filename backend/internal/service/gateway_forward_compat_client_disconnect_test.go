@@ -349,7 +349,7 @@ func TestAnthropicCompatStreaming_EOFWithoutTerminalEventFails(t *testing.T) {
 	}
 }
 
-func TestAnthropicCompatStreaming_EOFBeforeMessageStartKeepsExistingEnding(t *testing.T) {
+func TestAnthropicCompatStreaming_EOFBeforeMessageStartRejectsMissingUsage(t *testing.T) {
 	for name, handle := range compatStreamHandlers() {
 		t.Run(name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
@@ -358,9 +358,11 @@ func TestAnthropicCompatStreaming_EOFBeforeMessageStartKeepsExistingEnding(t *te
 
 			result, err := handle(&GatewayService{}, &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))}, c)
 
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			require.NotContains(t, rec.Body.String(), compatStreamFailureMarkers[name])
+			var missing *anthropicUsageMissingError
+			require.ErrorAs(t, err, &missing)
+			require.Nil(t, result, "an unmetered empty stream must not create a successful zero bill")
+			require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
+			require.NotContains(t, rec.Body.String(), compatStreamTerminalMarkers[name])
 		})
 	}
 }
@@ -414,16 +416,16 @@ func TestAnthropicCompatStreaming_UpstreamErrorEventEndsStreamWithoutWaiting(t *
 
 				got := runCompatStreamWithDeadline(t, handle, newCompatStreamIdleTestService(0), resp, c)
 
+				require.Error(t, got.err)
+				var retrySignal *sseStreamErrorEventError
+				require.False(t, errors.As(got.err, &retrySignal), "an already delivered partial response must not be replayed")
+				require.NotNil(t, got.result)
+				require.Equal(t, 20, got.result.Usage.InputTokens)
+				require.Equal(t, 1, got.result.Usage.OutputTokens)
 				if disconnect {
-					require.NoError(t, got.err)
-					require.NotNil(t, got.result)
 					require.True(t, got.result.ClientDisconnect)
-					require.Equal(t, 20, got.result.Usage.InputTokens)
 					require.Zero(t, writer.writesAfterError)
 				} else {
-					var sseErr *sseStreamErrorEventError
-					require.ErrorAs(t, got.err, &sseErr)
-					require.Nil(t, got.result, "an upstream error event is not billed while the client is online")
 					require.Equal(t, 1, strings.Count(writer.Body.String(), compatStreamFailureMarkers[name]))
 					require.Contains(t, writer.Body.String(), "Overloaded")
 				}
@@ -454,9 +456,12 @@ func TestAnthropicCompatStreaming_UpstreamErrorEventStopsReadingBufferedEvents(t
 
 			result, err := handle(&GatewayService{}, &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(anthropicStreamWithInBandError("Overloaded", after)))}, c)
 
-			var sseErr *sseStreamErrorEventError
-			require.ErrorAs(t, err, &sseErr)
-			require.Nil(t, result)
+			require.Error(t, err)
+			var retrySignal *sseStreamErrorEventError
+			require.False(t, errors.As(err, &retrySignal))
+			require.NotNil(t, result)
+			require.Equal(t, 20, result.Usage.InputTokens)
+			require.Equal(t, 1, result.Usage.OutputTokens, "usage after the error must not overwrite the observed partial cost")
 			body := rec.Body.String()
 			require.NotContains(t, body, "LEAKED")
 			require.NotContains(t, body, compatStreamTerminalMarkers[name])
@@ -540,9 +545,17 @@ func TestForwardAsCompatStreaming_UpstreamErrorEventFailsOver(t *testing.T) {
 				}
 
 				var failoverErr *UpstreamFailoverError
-				require.ErrorAs(t, err, &failoverErr)
-				require.Equal(t, tc.wantStatus, failoverErr.StatusCode)
-				require.Nil(t, result)
+				require.Error(t, err)
+				if tc.name == "before_output" {
+					require.ErrorAs(t, err, &failoverErr)
+					require.Equal(t, tc.wantStatus, failoverErr.StatusCode)
+					require.Nil(t, result)
+				} else {
+					require.False(t, errors.As(err, &failoverErr), "a metered partial response must not be replayed")
+					require.NotNil(t, result)
+					require.Equal(t, 20, result.Usage.InputTokens)
+					require.Equal(t, 1, result.Usage.OutputTokens)
+				}
 			})
 		}
 	}

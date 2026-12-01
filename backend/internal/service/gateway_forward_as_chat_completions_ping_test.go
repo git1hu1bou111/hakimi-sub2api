@@ -157,15 +157,32 @@ func TestHandleCCStreamingFromAnthropic_PingFlushesImmediately(t *testing.T) {
 }
 
 func TestHandleCCStreamingFromAnthropic_PingDoesNotSetFirstToken(t *testing.T) {
-	writer := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(writer)
-	result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(
-		&http.Response{Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))},
-		context, "gpt-5", "claude-sonnet-4.5", nil, time.Now(),
-	)
-	require.NoError(t, err)
-	require.Nil(t, result.FirstTokenMs)
-	require.True(t, strings.HasPrefix(writer.Body.String(), ": ping\n\n"))
+	for _, tc := range []struct {
+		name    string
+		payload string
+		missing bool
+	}{
+		{name: "explicit zero metering", payload: `{"type":"ping","usage":{"input_tokens":0,"output_tokens":0}}`},
+		{name: "missing metering", payload: `{"type":"ping"}`, missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(writer)
+			result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(
+				&http.Response{Body: io.NopCloser(strings.NewReader("event: ping\ndata: " + tc.payload + "\n\n"))},
+				context, "gpt-5", "claude-sonnet-4.5", nil, time.Now(),
+			)
+			if tc.missing {
+				var missing *anthropicUsageMissingError
+				require.ErrorAs(t, err, &missing)
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.Nil(t, result.FirstTokenMs)
+			}
+			require.True(t, strings.HasPrefix(writer.Body.String(), ": ping\n\n"))
+		})
+	}
 }
 
 func TestHandleCCStreamingFromAnthropic_PingWriteFailureStopsDownstream(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -217,7 +218,7 @@ func (s *GatewayService) ForwardAsResponses(
 	var handleErr error
 	if clientStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, account)
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
@@ -226,7 +227,7 @@ func (s *GatewayService) ForwardAsResponses(
 			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 		}
 	} else {
-		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, account)
 	}
 
 	return result, handleErr
@@ -447,6 +448,59 @@ func parseAnthropicSSEField(line, field string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, prefix)), true
 }
 
+// Read whole events: SSE joins multiple data fields with newlines, and a final
+// event may arrive without a blank separator before the upstream closes.
+func readResponsesAnthropicEvent(nextLine func() (string, bool)) (string, string, bool) {
+	name := ""
+	var data []string
+	for {
+		line, ok := nextLine()
+		if !ok {
+			return name, strings.Join(data, "\n"), name != "" || len(data) > 0
+		}
+		if line == "" {
+			if name != "" || len(data) > 0 {
+				return name, strings.Join(data, "\n"), true
+			}
+			continue
+		}
+		if value, ok := extractAnthropicSSEDataLine(line); ok {
+			data = append(data, value)
+		} else if value, ok := parseAnthropicSSEField(line, "event"); ok {
+			name = value
+		}
+	}
+}
+
+func decodeResponsesAnthropicEvent(name, payload string) (*apicompat.AnthropicStreamEvent, error) {
+	// Compatible providers may put a string in top-level message on an error
+	// frame. Recognize the failure before decoding the message object schema.
+	if name == "error" || anthropicResponseIsError(gjson.Parse(payload)) {
+		return &apicompat.AnthropicStreamEvent{Type: "error"}, nil
+	}
+	if strings.TrimSpace(payload) == "[DONE]" || payload == "" && name != "" {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			name = "message_stop"
+		}
+		return &apicompat.AnthropicStreamEvent{Type: name}, nil
+	}
+	var event apicompat.AnthropicStreamEvent
+	if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		// Usage is parsed independently from raw JSON. A malformed native meter
+		// must not hide the event structure or a valid provider meter alias.
+		withoutUsage, _ := sjson.Delete(payload, "usage")
+		withoutUsage, _ = sjson.Delete(withoutUsage, "message.usage")
+		event = apicompat.AnthropicStreamEvent{}
+		if err := json.Unmarshal([]byte(withoutUsage), &event); err != nil {
+			return nil, err
+		}
+	}
+	if event.Type == "" {
+		event.Type = name
+	}
+	return &event, nil
+}
+
 // handleResponsesBufferedStreamingResponse reads all Anthropic SSE events from
 // the upstream streaming response, assembles them into a complete Anthropic
 // response, converts to Responses API JSON format, and writes it to the client.
@@ -458,6 +512,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	reasoningEffort *string,
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
+	accounts ...*Account,
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
@@ -474,26 +529,30 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	streamStatus := &anthropicCompatStream{body: resp.Body}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
-			continue
+	var account *Account
+	if len(accounts) > 0 {
+		account = accounts[0]
+	}
+	resultWithUsage := func() *ForwardResult {
+		if !usage.hasObservedTokens() {
+			return nil
 		}
-
-		// Read the data line
-		if !scanner.Scan() {
+		return &ForwardResult{
+			UpstreamResponseModel: observer.Model(), UpstreamResponseModelConflict: observer.Conflict(),
+			UpstreamResponseServiceTier: observer.ServiceTier(), RequestID: requestID,
+			UpstreamHeaders: resp.Header, Usage: usage, Model: originalModel, UpstreamModel: mappedModel,
+			ReasoningEffort: reasoningEffort, Duration: time.Since(startTime),
+		}
+	}
+	nextLine := func() (string, bool) { ok := scanner.Scan(); return scanner.Text(), ok }
+	for {
+		eventType, payload, ok := readResponsesAnthropicEvent(nextLine)
+		if !ok {
 			break
 		}
-		dataLine := scanner.Text()
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
-		}
-
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		parseSSEUsagePassthrough(payload, &usage)
+		event, err := decodeResponsesAnthropicEvent(eventType, payload)
+		if err != nil {
 			logger.L().Warn("forward_as_responses buffered: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -503,7 +562,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 
 		observer.ObserveAnthropic([]byte(payload))
-		streamStatus.observe(&event, payload)
+		streamStatus.observe(event, payload)
 		if streamStatus.upstreamErrType != "" {
 			break
 		}
@@ -555,22 +614,34 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	streamStatus.readErr = scanner.Err()
+	if streamStatus.upstreamErrType != "" {
+		err := recordAnthropicInBandError(c, resp, account, true)
+		writeResponsesError(c, http.StatusBadGateway, streamStatus.upstreamErrType, streamStatus.upstreamErrMessage)
+		return resultWithUsage(), err
+	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		writeResponsesError(c, http.StatusBadGateway, "server_error", failure.message)
-		return &ForwardResult{
-			UpstreamResponseModel:         observer.Model(),
-			UpstreamResponseModelConflict: observer.Conflict(),
-			UpstreamResponseServiceTier:   observer.ServiceTier(),
-			RequestID:                     requestID, UpstreamHeaders: resp.Header, Usage: usage,
-			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
-			Duration: time.Since(startTime),
-		}, failure.err
+		return resultWithUsage(), failure.err
 	}
 
 	if finalResp == nil {
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
-		return nil, fmt.Errorf("upstream stream ended without response")
+		return resultWithUsage(), fmt.Errorf("upstream stream ended without response")
+	}
+	if !usage.hasReportedUsage() {
+		// Record the shared metering failure, then emit the client's Responses
+		// JSON shape rather than the Anthropic error written by the raw handler.
+		MarkResponseCommitted(c)
+		meterResponse := *resp
+		meterResponse.Header = resp.Header.Clone()
+		if meterResponse.Header == nil {
+			meterResponse.Header = make(http.Header)
+		}
+		meterResponse.Header.Set("Content-Type", "application/json")
+		err := s.missingAnthropicUsage(c, &meterResponse, account)
+		writeResponsesError(c, http.StatusBadGateway, anthropicUsageMissingCode, anthropicUsageMissingMessage)
+		return nil, err
 	}
 
 	// Update usage from accumulated delta
@@ -628,6 +699,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	reasoningEffort *string,
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
+	accounts ...*Account,
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
@@ -647,6 +719,10 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage
+	var account *Account
+	if len(accounts) > 0 {
+		account = accounts[0]
+	}
 	var firstTokenMs *int
 	firstChunk := true
 	writerSizeBeforeStream := c.Writer.Size()
@@ -670,6 +746,23 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			FirstTokenMs:                  firstTokenMs,
 			ClientDisconnect:              stream.clientDisconnected,
 		}
+	}
+
+	partialWithUsage := func() *ForwardResult {
+		if !usage.hasObservedTokens() {
+			return nil
+		}
+		return resultWithUsage()
+	}
+	missingUsage := func() (*ForwardResult, error) {
+		MarkResponseCommitted(c)
+		err := s.missingAnthropicUsage(c, resp, account)
+		if !stream.clientDisconnected {
+			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
+				err: err, errType: anthropicUsageMissingCode, message: anthropicUsageMissingMessage,
+			})
+		}
+		return nil, err
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
@@ -732,10 +825,30 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	finalizeStream := func() (*ForwardResult, error) {
+		if stream.upstreamErrType != "" {
+			failure := &anthropicCompatStreamFailure{
+				err:     &sseStreamErrorEventError{RawData: stream.upstreamErrPayload},
+				errType: stream.upstreamErrType, message: stream.upstreamErrMessage,
+			}
+			// Keep the existing retry signal only before output and without any
+			// observed cost. A partial answer or a gone client cannot be replayed.
+			if !stream.clientDisconnected && !usage.hasObservedTokens() && c.Writer.Size() == writerSizeBeforeStream {
+				return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {})
+			}
+			err := recordAnthropicInBandError(c, resp, account, false)
+			failure.err = err
+			if !stream.clientDisconnected {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
+			}
+			return partialWithUsage(), err
+		}
 		if failure := stream.failure(); failure != nil {
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
 			})
+		}
+		if !usage.hasReportedUsage() {
+			return missingUsage()
 		}
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
@@ -756,24 +869,11 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// Read Anthropic SSE events
 	for {
-		line, ok := stream.nextLine()
+		eventType, payload, ok := readResponsesAnthropicEvent(stream.nextLine)
 		if !ok {
 			break
 		}
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
-			continue
-		}
-
-		// Read data line
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
-		}
+		parseSSEUsagePassthrough(payload, &usage)
 
 		var restored [2][]byte
 		n := 1
@@ -783,8 +883,8 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
 		for _, payload := range restored[:n] {
-			var event apicompat.AnthropicStreamEvent
-			if err := json.Unmarshal(payload, &event); err != nil {
+			event, err := decodeResponsesAnthropicEvent(eventType, string(payload))
+			if err != nil {
 				logger.L().Warn("forward_as_responses stream: failed to parse event",
 					zap.Error(err),
 					zap.String("request_id", requestID),
@@ -794,11 +894,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			}
 
 			observer.ObserveAnthropic(payload)
-			stream.observe(&event, string(payload))
+			stream.observe(event, string(payload))
 			if stream.upstreamErrType != "" {
 				break
 			}
-			processEvent(&event)
+			if event.Type == "message_stop" && !usage.hasReportedUsage() {
+				return missingUsage()
+			}
+			processEvent(event)
 		}
 		if stream.upstreamErrType != "" {
 			break

@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -210,7 +211,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var handleErr error
 	if clientStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, account)
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
@@ -219,7 +220,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 		}
 	} else {
-		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, account)
 	}
 
 	return result, handleErr
@@ -256,7 +257,12 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	accounts ...*Account,
 ) (*ForwardResult, error) {
+	var account *Account
+	if len(accounts) > 0 {
+		account = accounts[0]
+	}
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
@@ -271,25 +277,33 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	streamStatus := &anthropicCompatStream{body: resp.Body}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等 Anthropic 兼容上游
-		// 返回紧凑格式，严格匹配 "event: " 会丢弃全部事件（#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
+	resultWithUsage := func() *ForwardResult {
+		return &ForwardResult{
+			UpstreamResponseModel: observer.Model(), UpstreamResponseModelConflict: observer.Conflict(),
+			UpstreamResponseServiceTier: observer.ServiceTier(), RequestID: requestID, UpstreamHeaders: resp.Header,
+			Usage: usage, Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
+			Duration: time.Since(startTime),
 		}
+	}
+	nextLine := func() (string, bool) {
+		if scanner.Scan() {
+			return scanner.Text(), true
+		}
+		return "", false
+	}
 
-		if !scanner.Scan() {
+	for {
+		eventName, payload, ok := readCCAnthropicEvent(nextLine)
+		if !ok {
 			break
 		}
-		payload, ok := extractOpenAISSEDataLine(scanner.Text())
-		if !ok {
+		parseSSEUsagePassthrough(payload, &usage)
+		if strings.TrimSpace(payload) == "[DONE]" {
+			streamStatus.sawTerminal = true
 			continue
 		}
-
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		event, err := decodeCCAnthropicEvent(eventName, payload)
+		if err != nil {
 			continue
 		}
 
@@ -342,22 +356,32 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	streamStatus.readErr = scanner.Err()
-	if failure := streamStatus.failure(); failure != nil {
+	failure := streamStatus.failure()
+	if streamStatus.upstreamErrType != "" {
+		failure = &anthropicCompatStreamFailure{
+			err:     recordAnthropicInBandError(c, resp, account, true),
+			errType: streamStatus.upstreamErrType, message: streamStatus.upstreamErrMessage,
+		}
+	}
+	if failure != nil {
 		_ = resp.Body.Close()
 		writeGatewayCCError(c, http.StatusBadGateway, "server_error", failure.message)
-		return &ForwardResult{
-			UpstreamResponseModel:         observer.Model(),
-			UpstreamResponseModelConflict: observer.Conflict(),
-			UpstreamResponseServiceTier:   observer.ServiceTier(),
-			RequestID:                     requestID, UpstreamHeaders: resp.Header, Usage: usage,
-			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
-			Duration: time.Since(startTime),
-		}, failure.err
+		if !usage.hasObservedTokens() {
+			return nil, failure.err
+		}
+		return resultWithUsage(), failure.err
 	}
 
 	if finalResp == nil {
 		writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
-		return nil, fmt.Errorf("upstream stream ended without response")
+		err := fmt.Errorf("upstream stream ended without response")
+		if usage.hasObservedTokens() {
+			return resultWithUsage(), err
+		}
+		return nil, err
+	}
+	if !usage.hasReportedUsage() {
+		return nil, s.missingCCAnthropicUsage(c, resp, account, false)
 	}
 
 	// Update usage from accumulated delta
@@ -409,7 +433,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	accounts ...*Account,
 ) (*ForwardResult, error) {
+	var account *Account
+	if len(accounts) > 0 {
+		account = accounts[0]
+	}
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
@@ -522,21 +551,18 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 
 	for {
-		line, ok := stream.nextLine()
+		eventName, payload, ok := readCCAnthropicEvent(stream.nextLine)
 		if !ok {
 			break
 		}
-		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
+		// Meter the original frame once, before tool rewriting or conversion can
+		// erase field presence, compatible aliases, or terminal-only usage.
+		parseSSEUsagePassthrough(payload, &usage)
+		if strings.TrimSpace(payload) == "[DONE]" {
+			stream.sawTerminal = true
+			if !usage.hasReportedUsage() {
+				return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
+			}
 			continue
 		}
 
@@ -548,19 +574,21 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
 		for _, payload := range restored[:n] {
-			var event apicompat.AnthropicStreamEvent
-			if err := json.Unmarshal(payload, &event); err != nil {
+			event, err := decodeCCAnthropicEvent(eventName, string(payload))
+			if err != nil {
 				continue
 			}
 
-			// Forward received usage regardless of the client stream_options.
-			// The intermediate Responses converter synthesizes usage even when absent.
-			ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, string(payload))
+			// The converter synthesizes usage, so retain raw presence separately.
+			ccState.IncludeUsage = ccState.IncludeUsage || usage.hasReportedUsage() || anthropicChatStreamHasUsage(&event, string(payload))
 
 			observer.ObserveAnthropic(payload)
 			stream.observe(&event, string(payload))
 			if stream.upstreamErrType != "" {
 				break
+			}
+			if event.Type == "message_stop" && !usage.hasReportedUsage() {
+				return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
 			}
 			processAnthropicEvent(&event)
 		}
@@ -570,10 +598,31 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 
 	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
+	if stream.upstreamErrType != "" {
+		// Retain the existing pre-output retry path only when no metered work
+		// or client output would be replayed.
+		if !stream.clientDisconnected && !usage.hasObservedTokens() && c.Writer.Size() == writerSizeBeforeStream {
+			return nil, &sseStreamErrorEventError{RawData: stream.upstreamErrPayload}
+		}
+		failure := &anthropicCompatStreamFailure{
+			err:     recordAnthropicInBandError(c, resp, account, false),
+			errType: stream.upstreamErrType, message: stream.upstreamErrMessage,
+		}
+		if !stream.clientDisconnected {
+			writeAnthropicCompatCCStreamFailure(c, failure)
+		}
+		if !usage.hasObservedTokens() {
+			return nil, failure.err
+		}
+		return resultWithUsage(), failure.err
+	}
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)
 		})
+	}
+	if !usage.hasReportedUsage() {
+		return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
 	}
 	if stream.clientDisconnected {
 		return resultWithUsage(), nil
@@ -622,4 +671,74 @@ func anthropicChatStreamHasUsage(event *apicompat.AnthropicStreamEvent, payload 
 	default:
 		return false
 	}
+}
+
+// readCCAnthropicEvent preserves SSE framing while accepting compact fields,
+// multiline data and a final event that is not followed by a blank line.
+// The existing scanner/line-pump transport budgets bound each buffered event.
+func readCCAnthropicEvent(nextLine func() (string, bool)) (string, string, bool) {
+	var eventName string
+	var data []string
+	for {
+		line, ok := nextLine()
+		if !ok {
+			return eventName, strings.Join(data, "\n"), eventName != "" || len(data) > 0
+		}
+		if strings.TrimSpace(line) == "" {
+			if eventName != "" || len(data) > 0 {
+				return eventName, strings.Join(data, "\n"), true
+			}
+			continue
+		}
+		if name, ok := extractOpenAISSEEventLine(line); ok {
+			eventName = name
+		} else if payload, ok := extractOpenAISSEDataLine(line); ok {
+			data = append(data, payload)
+		}
+	}
+}
+
+func decodeCCAnthropicEvent(eventName, payload string) (apicompat.AnthropicStreamEvent, error) {
+	if eventName == "error" || anthropicResponseIsError(gjson.Parse(payload)) {
+		return apicompat.AnthropicStreamEvent{Type: "error"}, nil
+	}
+	var event apicompat.AnthropicStreamEvent
+	err := json.Unmarshal([]byte(payload), &event)
+	if err != nil && gjson.Valid(payload) {
+		// Usage has already been read from the raw payload. A malformed native
+		// field with a valid compatible alias must not discard the event itself.
+		withoutUsage, _ := sjson.Delete(payload, "usage")
+		withoutUsage, _ = sjson.Delete(withoutUsage, "message.usage")
+		event = apicompat.AnthropicStreamEvent{}
+		err = json.Unmarshal([]byte(withoutUsage), &event)
+	}
+	if event.Type == "" {
+		event.Type = eventName
+	}
+	return event, err
+}
+
+func (s *GatewayService) missingCCAnthropicUsage(c *gin.Context, resp *http.Response, account *Account, stream bool, disconnected ...bool) error {
+	// Record the common metering error without writing Anthropic wire format
+	// into this OpenAI-compatible endpoint.
+	MarkResponseCommitted(c)
+	meteringResponse := *resp
+	meteringResponse.Header = resp.Header.Clone()
+	if !stream {
+		meteringResponse.Header.Set("Content-Type", "application/json")
+	}
+	err := s.missingAnthropicUsage(c, &meteringResponse, account)
+	if len(disconnected) > 0 && disconnected[0] {
+		return err
+	}
+	if stream {
+		payload, _ := json.Marshal(gin.H{"error": gin.H{
+			"type": "upstream_error", "code": anthropicUsageMissingCode, "message": anthropicUsageMissingMessage,
+		}})
+		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
+		c.Writer.Flush()
+	} else {
+		writeGatewayCCError(c, http.StatusBadGateway, "upstream_error", anthropicUsageMissingMessage)
+	}
+	return err
 }

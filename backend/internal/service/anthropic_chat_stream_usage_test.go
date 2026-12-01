@@ -73,6 +73,22 @@ func TestAnthropicChatStreamAuthoritativeUsage(t *testing.T) {
 							svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 							account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test"}}
 							result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+							if !tc.want {
+								var missing *anthropicUsageMissingError
+								require.ErrorAs(t, err, &missing)
+								require.Nil(t, result, "omitted or null usage must not produce a zero bill")
+								out := rec.Body.String()
+								require.NotContains(t, out, "[DONE]", "unmetered failure must not complete successfully")
+								require.Equal(t, 1, strings.Count(out, anthropicUsageMissingCode), "emit one metering error")
+								for _, line := range strings.Split(out, "\n") {
+									if strings.HasPrefix(line, "data: ") {
+										var chunk apicompat.ChatCompletionsChunk
+										require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk))
+										require.Nil(t, chunk.Usage, "conversion must not synthesize authoritative usage")
+									}
+								}
+								return
+							}
 							require.NoError(t, err)
 							require.Equal(t, tc.billableInput, result.Usage.InputTokens)
 							require.Equal(t, tc.output, result.Usage.OutputTokens)

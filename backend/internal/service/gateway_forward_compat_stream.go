@@ -101,6 +101,11 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 // 读间隔超时时关闭 body，解除泵 goroutine 阻塞中的读并释放上游连接。
 // 上游流结束时请求 ctx 已取消的，按客户端已断开收尾。
 func (st *anthropicCompatStream) nextLine() (string, bool) {
+	// A frame reader may flush its final buffered event after a read failure.
+	// A later read must not replace that original cause with the pump's EOF.
+	if st.readErr != nil {
+		return "", false
+	}
 	for {
 		line, err := st.pump.nextOrClientGone(st.clientGone)
 		if err == nil {
