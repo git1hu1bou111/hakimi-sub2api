@@ -680,6 +680,7 @@ type ClaudeUsage struct {
 	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
 	thinkingTokens        int
 	thinkingTokensPresent bool
+	usageReported         bool
 
 	cacheCreationInputTokensPresent     bool
 	cacheCreationInputTokensFromDetails bool

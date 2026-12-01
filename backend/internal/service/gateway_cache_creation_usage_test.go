@@ -464,19 +464,23 @@ func TestAnthropicCacheCreationNullBodyParity(t *testing.T) {
 		payload  string
 		want     int
 		present  bool
+		reported bool
 		wantCost float64
 	}{
-		{"missing aggregate", `{"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, false, 0.8},
-		{"null aggregate", `{"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, false, 0.8},
-		{"zero aggregate", `{"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, true, 0.8},
-		{"null TTL with positive aggregate", `{"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null}}`, 100, true, 0.2},
-		{"all null", `{"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null}}`, 0, false, 0},
+		{"missing aggregate", `{"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, false, true, 0.8},
+		{"null aggregate", `{"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, false, true, 0.8},
+		{"zero aggregate", `{"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":200}}`, 200, true, true, 0.8},
+		{"null TTL with positive aggregate", `{"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null}}`, 100, true, true, 0.2},
+		{"all null", `{"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null}}`, 0, false, false, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var source apicompat.AnthropicUsage
 			require.NoError(t, json.Unmarshal([]byte(test.payload), &source))
 			typed := &ClaudeUsage{}
 			mergeAnthropicUsage(typed, source)
+			// Raw JSON parsers also retain whether any valid meter was present.
+			// The typed compatibility object does not carry that presence flag.
+			typed.usageReported = test.reported
 			raw := parseClaudeUsageFromResponseBody([]byte(`{"usage":` + test.payload + `}`))
 			generic := &ClaudeUsage{}
 			(&GatewayService{}).parseSSEUsage(`{"type":"message_start","message":{"usage":`+test.payload+`}}`, generic)

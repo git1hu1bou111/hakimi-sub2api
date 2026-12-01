@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -731,6 +732,7 @@ var (
 	sseMessageFieldBytes     = []byte(`"message"`)
 	sseModelFieldBytes       = []byte(`"model"`)
 	sseMessageStopValueBytes = []byte(`"message_stop"`)
+	sseErrorValueBytes       = []byte(`"error"`)
 )
 
 // sseEventNeedsJSONParse reports whether an Anthropic SSE data line must be
@@ -751,7 +753,7 @@ func sseEventNeedsJSONParse(eventName string, data []byte, useNoopDeltaKeepalive
 	if needModelReplace && bytes.Contains(data, sseMessageFieldBytes) {
 		return true
 	}
-	return bytes.Contains(data, sseUsageFieldBytes)
+	return bytes.Contains(data, sseUsageFieldBytes) || bytes.Contains(data, sseErrorValueBytes)
 }
 
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
@@ -920,34 +922,50 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		eventName := ""
-		dataLine := ""
+		dataLines := make([]string, 0, 1)
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
 			if strings.HasPrefix(trimmed, "event:") {
 				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
 				continue
 			}
-			if dataLine == "" && strings.HasPrefix(trimmed, "data:") {
-				dataLine = strings.TrimLeft(strings.TrimPrefix(trimmed, "data:"), " \t\n\f\r")
+			if data, ok := extractAnthropicSSEDataLine(line); ok {
+				dataLines = append(dataLines, data)
 			}
 		}
-
-		if eventName == "error" {
-			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
-		}
-
-		if dataLine == "" {
-			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
-		}
-
-		if dataLine == "[DONE]" {
-			sawTerminalEvent = true
+		dataLine := strings.Join(dataLines, "\n")
+		buildBlock := func(data string) string {
 			block := ""
 			if eventName != "" {
 				block = "event: " + eventName + "\n"
 			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			// Each logical newline needs its own data field on the wire. A bare
+			// newline inside a single data field would discard the remaining JSON.
+			return block + "data: " + strings.ReplaceAll(data, "\n", "\ndata: ") + "\n\n"
+		}
+
+		if eventName == "error" {
+			var event map[string]any
+			_ = json.Unmarshal([]byte(dataLine), &event)
+			return nil, dataLine, s.extractSSEUsagePatch(event, eventName), &sseStreamErrorEventError{RawData: dataLine}
+		}
+
+		if dataLine == "" {
+			if anthropicStreamEventIsTerminal(eventName, "") {
+				if !usage.hasReportedUsage() {
+					return nil, "", nil, &anthropicUsageMissingError{}
+				}
+				sawTerminalEvent = true
+			}
+			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
+		}
+
+		if strings.TrimSpace(dataLine) == "[DONE]" {
+			if !usage.hasReportedUsage() {
+				return nil, dataLine, nil, &anthropicUsageMissingError{}
+			}
+			sawTerminalEvent = true
+			return []string{buildBlock("[DONE]")}, "[DONE]", nil, nil
 		}
 
 		dataLineBytes := []byte(dataLine)
@@ -959,29 +977,28 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if strings.EqualFold(eventName, "message_stop") || bytes.Contains(dataLineBytes, sseMessageStopValueBytes) {
 				if anthropicStreamEventIsTerminal(eventName, dataLine) {
+					if !usage.hasReportedUsage() {
+						return nil, dataLine, nil, &anthropicUsageMissingError{}
+					}
 					sawTerminalEvent = true
 				}
 			}
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			return []string{buildBlock(dataLine)}, dataLine, nil, nil
 		}
 
 		var event map[string]any
 		if err := json.Unmarshal(dataLineBytes, &event); err != nil {
 			// JSON 解析失败，直接透传原始数据
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, nil, nil
+			return []string{buildBlock(dataLine)}, dataLine, nil, nil
 		}
 
 		eventType, _ := event["type"].(string)
+		if eventType == "" {
+			eventType = eventName
+		}
+		if anthropicResponseIsError(gjson.ParseBytes(dataLineBytes)) {
+			return nil, dataLine, s.extractSSEUsagePatch(event, eventName), &sseStreamErrorEventError{RawData: dataLine}
+		}
 		observer.ObserveAnthropic([]byte(dataLine))
 		if eventName == "" {
 			eventName = eventType
@@ -1071,36 +1088,24 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usagePatch := s.extractSSEUsagePatch(event)
+		usagePatch := s.extractSSEUsagePatch(event, eventName)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
+			if !usage.hasReportedUsage() && (usagePatch == nil || !usagePatch.usageReported) {
+				return nil, dataLine, usagePatch, &anthropicUsageMissingError{}
+			}
 			sawTerminalEvent = true
 		}
 		if !eventChanged {
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, usagePatch, nil
+			return []string{buildBlock(dataLine)}, dataLine, usagePatch, nil
 		}
 
 		newData, err := json.Marshal(event)
 		if err != nil {
 			// 序列化失败，直接透传原始数据
-			block := ""
-			if eventName != "" {
-				block = "event: " + eventName + "\n"
-			}
-			block += "data: " + dataLine + "\n\n"
-			return []string{block}, dataLine, usagePatch, nil
+			return []string{buildBlock(dataLine)}, dataLine, usagePatch, nil
 		}
 
-		block := ""
-		if eventName != "" {
-			block = "event: " + eventName + "\n"
-		}
-		block += "data: " + string(newData) + "\n\n"
-		return []string{block}, string(newData), usagePatch, nil
+		return []string{buildBlock(string(newData))}, string(newData), usagePatch, nil
 	}
 
 	flushCarry := func() {
@@ -1144,7 +1149,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			markDisconnected()
 			return
 		}
-		if _, werr := w.Write(reverseToolNamesIfPresent(c, ev)); werr != nil {
+		restored := reverseToolNamesIfPresent(c, ev)
+		if bytes.IndexByte(restored, '\n') >= 0 {
+			restored = bytes.ReplaceAll(restored, []byte("\n"), []byte("\ndata: "))
+		}
+		if _, werr := w.Write(restored); werr != nil {
 			markDisconnected()
 			return
 		}
@@ -1157,6 +1166,75 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		resetKeepaliveTimer()
 	}
 
+	// Boundaries, EOF and read failures must all consume a buffered final event
+	// through the same path, so its usage is merged and its payload written once.
+	processPendingEvent := func() error {
+		if len(pendingEventLines) == 0 {
+			return nil
+		}
+		outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
+		clear(pendingEventLines)
+		pendingEventLines = pendingEventLines[:0]
+		// Compatible providers may report real metering on the error frame
+		// itself. Keep it even though the frame still follows the error path.
+		if usagePatch != nil {
+			mergeSSEUsagePatch(usage, usagePatch)
+		}
+		if err != nil {
+			var missingUsage *anthropicUsageMissingError
+			if errors.As(err, &missingUsage) {
+				flushCarry()
+				return s.missingAnthropicUsage(c, resp, account)
+			}
+			if clientDisconnected {
+				// Do not wrap the SSE retry signal after the client is gone.
+				return fmt.Errorf("upstream stream failed after client disconnect: %v", err)
+			}
+			flushCarry()
+			return err
+		}
+
+		// A restorer can split or withhold a block. Meter the original event once.
+		if data != "" {
+			if firstTokenMs == nil && data != "[DONE]" {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &ms
+			}
+		}
+		for _, block := range outputBlocks {
+			if toolNameRestorer == nil || data == "" {
+				writeRestoredBlock(block)
+				continue
+			}
+			dataAt := strings.Index(block, "data:")
+			if dataAt < 0 {
+				writeRestoredBlock(block)
+				continue
+			}
+			start := dataAt + len("data:")
+			if start < len(block) && block[start] == ' ' {
+				start++
+			}
+			// data is the joined logical payload, without subsequent SSE data:
+			// prefixes. Keep the original wire block when no rewrite is needed.
+			payload := streamEventBytes(data)
+			var restored [2][]byte
+			n := toolNameRestorer.restoreInto(payload, &restored)
+			for i, ev := range restored[:n] {
+				if i == n-1 && bytes.Equal(ev, payload) {
+					writeRestoredBlock(block)
+					continue
+				}
+				prefix := block[:start]
+				if i == 0 && n == 2 {
+					prefix = "event: content_block_delta\ndata: "
+				}
+				writeRestoredParts(prefix, ev)
+			}
+		}
+		return nil
+	}
+
 	for {
 		select {
 		case ev, ok := <-events:
@@ -1165,15 +1243,27 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if !ok {
 				// 上游完成，返回结果
+				if err := processPendingEvent(); err != nil {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, err
+				}
 				flushCarry()
 				if !sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
+				if !usage.hasReportedUsage() {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, s.missingAnthropicUsage(c, resp, account)
+				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				if err := processPendingEvent(); err != nil {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, err
+				}
 				if sawTerminalEvent {
 					flushCarry()
+					if !usage.hasReportedUsage() {
+						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, s.missingAnthropicUsage(c, resp, account)
+					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
@@ -1227,68 +1317,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			trimmed := strings.TrimSpace(line)
 
 			if trimmed == "" {
-				if len(pendingEventLines) == 0 {
-					continue
-				}
-
-				outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
-				clear(pendingEventLines)
-				pendingEventLines = pendingEventLines[:0]
-				if err != nil {
-					if clientDisconnected {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
-					}
-					flushCarry()
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, err
-				}
-
-				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
-				if data != "" {
-					if firstTokenMs == nil && data != "[DONE]" {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
-					}
-					if usagePatch != nil {
-						mergeSSEUsagePatch(usage, usagePatch)
-					}
-				}
-
-				if toolNameRestorer == nil {
-					for _, block := range outputBlocks {
-						writeRestoredBlock(block)
-					}
-				} else {
-					for _, block := range outputBlocks {
-						dataAt := strings.Index(block, "data:")
-						if dataAt < 0 {
-							writeRestoredBlock(block)
-							continue
-						}
-						start := dataAt + len("data:")
-						if start < len(block) && block[start] == ' ' {
-							start++
-						}
-						end := len(block) - len("\n\n")
-						if end < start {
-							end = len(block)
-						}
-						payload := streamEventBytes(block[start:end])
-						var restored [2][]byte
-						n := toolNameRestorer.restoreInto(payload, &restored)
-						for i, ev := range restored[:n] {
-							if i == n-1 && bytes.Equal(ev, payload) {
-								writeRestoredBlock(block)
-								continue
-							}
-							prefix := block[:start]
-							if i == 0 && n == 2 {
-								// out[0] 是按约定补发的 carry，永远是 content_block_delta；
-								// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
-								prefix = "event: content_block_delta\ndata: "
-							}
-							writeRestoredParts(prefix, ev)
-						}
-					}
+				if err := processPendingEvent(); err != nil {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, err
 				}
 				continue
 			}
@@ -1299,6 +1329,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if time.Since(lastRead) < streamInterval {
 				continue
+			}
+			if err := processPendingEvent(); err != nil {
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, err
 			}
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
@@ -1355,6 +1388,7 @@ func (s *GatewayService) parseSSEUsage(data string, usage *ClaudeUsage) {
 }
 
 type sseUsagePatch struct {
+	usageReported            bool
 	promptTokens             int
 	promptCacheMissTokens    *int
 	inputTokens              int
@@ -1371,12 +1405,15 @@ type sseUsagePatch struct {
 	hasCacheCreation1h       bool
 }
 
-func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
+func (s *GatewayService) extractSSEUsagePatch(event map[string]any, eventNames ...string) *sseUsagePatch {
 	if len(event) == 0 {
 		return nil
 	}
 
 	eventType, _ := event["type"].(string)
+	if eventType == "" && len(eventNames) > 0 {
+		eventType = eventNames[0]
+	}
 	switch eventType {
 	case "message_start":
 		msg, _ := event["message"].(map[string]any)
@@ -1386,9 +1423,9 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		}
 
 		patch := extractAnthropicPromptPatch(usageObj)
-		patch.hasInputTokens = true
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
 			patch.inputTokens = v
+			patch.hasInputTokens = true
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
 			patch.cacheCreationInputTokens = v
@@ -1401,8 +1438,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		applyAnthropicCacheReadAliases(patch, usageObj)
 		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
 		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
-			patch.outputTokens = v
+		output, reported := parseSSEUsageInt(usageObj["output_tokens"])
+		if !reported {
+			output, reported = parseSSEUsageInt(usageObj["completion_tokens"])
+		}
+		if reported && output > 0 {
+			patch.outputTokens = output
 			patch.hasOutputTokens = true
 		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
@@ -1417,7 +1458,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		}
 		return patch
 
-	case "message_delta":
+	case "message_delta", "message_stop", "error", "":
 		usageObj, _ := event["usage"].(map[string]any)
 		if len(usageObj) == 0 {
 			return nil
@@ -1428,8 +1469,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.inputTokens = v
 			patch.hasInputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
-			patch.outputTokens = v
+		output, reported := parseSSEUsageInt(usageObj["output_tokens"])
+		if !reported {
+			output, reported = parseSSEUsageInt(usageObj["completion_tokens"])
+		}
+		if reported && output > 0 {
+			patch.outputTokens = output
 			patch.hasOutputTokens = true
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok && v >= 0 {
@@ -1458,7 +1503,8 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 }
 
 func extractAnthropicPromptPatch(usageObj map[string]any) *sseUsagePatch {
-	patch := &sseUsagePatch{}
+	raw, _ := json.Marshal(usageObj)
+	patch := &sseUsagePatch{usageReported: hasAnthropicUsageFields(gjson.ParseBytes(raw))}
 	patch.promptTokens, _ = parseSSEUsageInt(usageObj["prompt_tokens"])
 	if value, ok := parseSSEUsageInt(usageObj["prompt_cache_miss_tokens"]); ok {
 		patch.promptCacheMissTokens = &value
@@ -1483,6 +1529,7 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if usage == nil || patch == nil {
 		return
 	}
+	usage.usageReported = usage.usageReported || patch.usageReported
 
 	if patch.hasInputTokens {
 		usage.InputTokens = patch.inputTokens
@@ -1514,24 +1561,27 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 func parseSSEUsageInt(value any) (int, bool) {
 	switch v := value.(type) {
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= math.Ldexp(1, strconv.IntSize-1) || math.Trunc(v) != v {
+			return 0, false
+		}
 		return int(v), true
 	case float32:
-		return int(v), true
+		return parseSSEUsageInt(float64(v))
 	case int:
-		return v, true
+		return v, v >= 0
 	case int64:
-		return int(v), true
+		return int(v), v >= 0 && int64(int(v)) == v
 	case int32:
-		return int(v), true
+		return int(v), v >= 0
 	case json.Number:
 		if i, err := v.Int64(); err == nil {
-			return int(i), true
+			return parseSSEUsageInt(i)
 		}
 		if f, err := v.Float64(); err == nil {
-			return int(f), true
+			return parseSSEUsageInt(f)
 		}
 	case string:
-		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && parsed >= 0 {
 			return parsed, true
 		}
 	}
@@ -1613,25 +1663,35 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 	observer.ObserveAnthropic(body)
 
-	// 解析usage
-	var response struct {
-		Usage ClaudeUsage `json:"usage"`
-	}
+	// Validate the response object before reading compatible usage fields. A
+	// malformed individual token field may still have a valid provider alias.
+	var response map[string]json.RawMessage
 	if err := json.Unmarshal(body, &response); err != nil {
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			return nil, invalidNonStreamingJSONFailoverError(ctx, s.rateLimitService, resp, account, body, err, mappedModel)
 		}
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
-
-	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
-	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
+	usageNode := gjson.GetBytes(body, "usage")
+	usage := parseClaudeUsageFromResponseBody(body)
+	if anthropicResponseIsError(gjson.ParseBytes(body)) {
+		err := recordAnthropicInBandError(c, resp, account, true)
+		writeGatewayErrorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream returned an error response")
+		MarkResponseCommitted(c)
+		if usage.hasObservedTokens() {
+			return usage, err
+		}
+		return nil, err
+	}
+	if !usage.hasReportedUsage() {
+		return nil, s.missingAnthropicUsage(c, resp, account)
+	}
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
-	if response.Usage.CacheReadInputTokens == 0 {
-		cachedTokens := gjson.GetBytes(body, "usage.cached_tokens").Int()
+	if usageNode.Get("cache_read_input_tokens").Int() <= 0 {
+		cachedTokens := usageNode.Get("cached_tokens").Int()
 		if cachedTokens > 0 {
-			response.Usage.CacheReadInputTokens = int(cachedTokens)
+			usage.CacheReadInputTokens = int(cachedTokens)
 			if newBody, err := sjson.SetBytes(body, "usage.cache_read_input_tokens", cachedTokens); err == nil {
 				body = newBody
 			}
@@ -1641,12 +1701,12 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// Cache TTL Override: 重写 non-streaming 响应中的 cache_creation 分类。
 	// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-		if changed := applyCacheTTLOverride(&response.Usage, overrideTarget); changed && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
+		if changed := applyCacheTTLOverride(usage, overrideTarget); changed && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
 			// 同步更新 body JSON 中的嵌套 cache_creation 对象
-			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", response.Usage.CacheCreation5mTokens); err == nil {
+			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", usage.CacheCreation5mTokens); err == nil {
 				body = newBody
 			}
-			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens", response.Usage.CacheCreation1hTokens); err == nil {
+			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens", usage.CacheCreation1hTokens); err == nil {
 				body = newBody
 			}
 		}
@@ -1672,7 +1732,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)
 
-	return &response.Usage, nil
+	return usage, nil
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段

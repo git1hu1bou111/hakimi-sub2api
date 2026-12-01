@@ -892,6 +892,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	} else {
 		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
 		if err != nil {
+			// A 2xx error body may still report real metered usage. Preserve
+			// that partial result while keeping retryable failures unbilled.
+			if partial := partialStreamUsageResult(c, resp, &streamingResult{usage: usage}, originalModel, mappedModel, startTime, err); partial != nil {
+				partial.Stream = false
+				return partial, err
+			}
 			return nil, err
 		}
 	}

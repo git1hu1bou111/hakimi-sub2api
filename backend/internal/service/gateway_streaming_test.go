@@ -622,6 +622,7 @@ func TestHandleStreamingResponse_FastPathForwardsDeltaBytesVerbatim(t *testing.T
 	delta := `{"delta":{"text":"你好","type":"text_delta"},"type":"content_block_delta","index":0,"extra":"a  b"}`
 	go func() {
 		defer func() { _ = pw.Close() }()
+		_, _ = pw.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"))
 		_, _ = pw.Write([]byte("event: content_block_delta\ndata: " + delta + "\n\n"))
 		_, _ = pw.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
 	}()
