@@ -27,6 +27,7 @@ import (
 
 type anthropicPassthroughForwardInput struct {
 	Body          []byte
+	ReleaseBody   func()
 	Parsed        *ParsedRequest
 	RequestModel  string
 	OriginalModel string
@@ -93,6 +94,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	}
 
 	var resp *http.Response
+	streamCtx := ctx
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
@@ -107,6 +109,19 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				return nil, err
 			}
 			input.Body = input.Parsed.Body.Bytes()
+		}
+		// A prior transport attempt may still own a reader. Keep normal
+		// end-of-handler accounting after any retry rather than undercount it.
+		streamCtx = ctx
+		if attempt == 1 && input.RequestStream {
+			streamCtx = withAnthropicStreamBodyCommit(ctx, upstreamReq, wireBody, input.Parsed, func() {
+				wireBody = nil
+				input.Body = nil
+				if input.ReleaseBody != nil {
+					input.ReleaseBody()
+					input.ReleaseBody = nil
+				}
+			})
 		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -255,7 +270,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var clientDisconnect bool
 	var responseErr error
 	if input.RequestStream {
-		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
+		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(streamCtx, resp, c, account, input.StartTime, input.RequestModel)
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
@@ -576,6 +591,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				flusher.Flush()
 				lastDataAt = time.Now()
 				resetKeepaliveTimer()
+				if boundary && !clientDisconnected && !upstreamError {
+					commitAnthropicStreamBody(ctx, trimmed)
+				}
 			}
 		}
 		clear(pendingLines)

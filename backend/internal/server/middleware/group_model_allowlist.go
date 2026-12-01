@@ -31,6 +31,15 @@ import (
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
+		// Attach bounded diagnostic labels before any middleware reads the body,
+		// including groups that do not enable the model allowlist.
+		if c.Request != nil {
+			var groupID int64
+			if ok && apiKey != nil && apiKey.Group != nil {
+				groupID = apiKey.Group.ID
+			}
+			httputil.SetRequestBodyMemoryLabels(c.Request.Context(), c.FullPath(), groupID)
+		}
 		if !ok || apiKey == nil || apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
 			c.Next()
 			return

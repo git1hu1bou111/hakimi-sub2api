@@ -655,6 +655,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
 	var attemptedAccountIDs []int64
 	upstreamServedSession := false
+	firstBodyAttempt := true
 	defer func() {
 		if upstreamServedSession {
 			return
@@ -932,6 +933,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			releasedRequestPayloadHash := ""
+			if firstBodyAttempt && reqStream && account.IsAnthropicAPIKeyPassthroughEnabled() {
+				attemptParsedReq.OnStreamBodyCommitted = func() {
+					// Forward may rewrite the request. Save the accepted wire hash,
+					// then drop every ingress/attempt reference before returning budget.
+					releasedRequestPayloadHash = service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+					body = nil
+					attemptBody = nil
+					bodyRef.Replace(nil)
+					parsedReq.Body.Replace(nil)
+					attemptParsedReq.Body.Replace(nil)
+					finishResponsesInput(c.Request)
+				}
+			}
+			firstBodyAttempt = false
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
@@ -944,6 +960,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 清理回调引用，防止 failover 重试时旧回调被错误调用
 			attemptParsedReq.OnUpstreamAccepted = nil
+			attemptParsedReq.OnStreamBodyCommitted = nil
 
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
@@ -956,7 +973,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				userAgent := c.GetHeader("User-Agent")
 				clientIP := ip.GetClientIP(c)
 				// Forward 内部可能继续改写 body，usage 去重指纹必须使用最终上游接受的当前 body。
-				requestPayloadHash := service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+				requestPayloadHash := releasedRequestPayloadHash
+				if requestPayloadHash == "" {
+					requestPayloadHash = service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+				}
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 

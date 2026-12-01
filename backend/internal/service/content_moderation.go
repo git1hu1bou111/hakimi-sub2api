@@ -1320,6 +1320,9 @@ func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInpu
 	if s.queueDisabled() {
 		return
 	}
+	// The worker audits the extracted content, never the original wire body.
+	// Do not keep the ingress allocation alive after the stream releases it.
+	input.Body = nil
 	task := contentModerationTask{
 		input:      input,
 		content:    content,
@@ -1339,6 +1342,8 @@ func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInp
 	if log == nil || s.queueDisabled() {
 		return
 	}
+	// Record-only tasks persist the already built log and need no request body.
+	input.Body = nil
 	accepted, queueSize := s.enqueueTask(cfg, contentModerationTask{
 		input:            input,
 		inputHash:        inputHash,
@@ -2041,11 +2046,13 @@ func (s *ContentModerationService) resolveModerationProxyURL(ctx context.Context
 func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, cfg *ContentModerationConfig, action string, flagged bool, highestCategory string, highestScore float64, scores map[string]float64, text string, latency *int, queueDelay *int, errText string) *ContentModerationLog {
 	var userID *int64
 	if input.UserID > 0 {
-		userID = &input.UserID
+		id := input.UserID
+		userID = &id
 	}
 	var apiKeyID *int64
 	if input.APIKeyID > 0 {
-		apiKeyID = &input.APIKeyID
+		id := input.APIKeyID
+		apiKeyID = &id
 	}
 	mode := cfg.Mode
 	if input.riskControlLogOnly {

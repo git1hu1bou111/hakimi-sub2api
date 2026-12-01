@@ -118,10 +118,11 @@ func keepCommittedResponsesInstructions(ctx context.Context, c *gin.Context) (fu
 	if restore == "" || restore == "null" {
 		return nil, true
 	}
-	echoCtx, release := pkghttputil.WithRequestBodyMemoryScope(ctx)
-	// If no separate reservation fits, keep the original ingress charge until
-	// Forward returns. In both cases remove the echo when the final event is done.
-	err := pkghttputil.ReserveRequestBodyMemory(echoCtx, int64(len(restore)))
+	// Transfer the bytes that survive into an independently owned reservation.
+	// Reserving them a second time can fail precisely when the shared budget is
+	// full, needlessly retaining the much larger input for the entire stream.
+	// Detach restores the original reservation if any extra bytes cannot fit.
+	_, release, err := pkghttputil.DetachRequestBodyMemory(ctx, int64(len(restore)))
 	return func() {
 		c.Set(openAIResponsesInstructionsEchoRestoreKey, "")
 		release()

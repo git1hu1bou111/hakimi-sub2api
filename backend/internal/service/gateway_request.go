@@ -447,6 +447,11 @@ type ParsedRequest struct {
 	// OnUpstreamAccepted 上游接受请求后立即调用（用于提前释放串行锁）
 	// 流式请求在收到 2xx 响应头后调用，避免持锁等流完成
 	OnUpstreamAccepted func()
+
+	// OnStreamBodyCommitted releases the ingress body only after the transport
+	// finished uploading and a semantic streaming event was delivered. It must
+	// not be invoked merely because upstream returned successful response headers.
+	OnStreamBodyCommitted func()
 }
 
 // NormalizeSessionUserAgent reduces UA noise for sticky-session and digest hashing.
@@ -574,6 +579,7 @@ func (p *ParsedRequest) CloneForBody(body []byte) (*ParsedRequest, error) {
 	clone := *p
 	clone.Body = NewRequestBodyRef(body)
 	clone.OnUpstreamAccepted = nil
+	clone.OnStreamBodyCommitted = nil
 	if state := p.reusableBodyState(body); state != nil {
 		clone.Body.parsed = state
 		// Restore derived fields just as reparsing would; callers can have

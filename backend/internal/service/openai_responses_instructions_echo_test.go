@@ -30,7 +30,7 @@ func TestResponsesCommittedInstructionsLifetime(t *testing.T) {
 	}{
 		{"unchanged drops comparison copy", false, 0, true},
 		{"changed keeps echo charged", true, int64(len(raw)), true},
-		{"full budget keeps ingress charged", true, 0, false},
+		{"full budget transfers echo and releases ingress", true, 0, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			limit := int64(len(body)) + tt.spareBytes
@@ -78,6 +78,58 @@ func TestResponsesCommittedInstructionsLifetime(t *testing.T) {
 			require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, retained))
 		})
 	}
+}
+
+func TestResponsesCommittedInstructionsTransferKeepsEchoUntilStreamEnds(t *testing.T) {
+	const limit = int64(4096)
+	budget := pkghttputil.NewBodyMemoryBudget(limit)
+	ctx, finish := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer finish()
+	require.NoError(t, pkghttputil.ReserveRequestBodyMemory(ctx, limit))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	const echo = `"original instructions"`
+	c.Set(openAIResponsesInstructionsEchoRestoreKey, echo)
+	releaseEcho, canRelease := keepCommittedResponsesInstructions(ctx, c)
+	require.True(t, canRelease)
+	require.NotNil(t, releaseEcho)
+	defer releaseEcho()
+	pkghttputil.FinishRequestBodyMemory(ctx)
+	finish() // Handler cleanup must not release the independent echo reservation.
+	require.Equal(t, echo, openAIResponsesInstructionsEchoRestoreValue(c))
+	probe, closeProbe := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer closeProbe()
+	require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, limit-int64(len(echo))))
+	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+	releaseEcho()
+	releaseEcho() // Stream and deferred cleanup may both reach the owner.
+	require.Empty(t, openAIResponsesInstructionsEchoRestoreValue(c))
+	require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, int64(len(echo))))
+	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+}
+
+func TestResponsesCommittedInstructionsFailedTransferPreservesIngress(t *testing.T) {
+	const limit = int64(16)
+	budget := pkghttputil.NewBodyMemoryBudget(limit)
+	ctx, finish := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer finish()
+	require.NoError(t, pkghttputil.ReserveRequestBodyMemory(ctx, limit))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	const echo = `"a retained echo larger than its ingress reservation"`
+	c.Set(openAIResponsesInstructionsEchoRestoreKey, echo)
+	releaseEcho, canRelease := keepCommittedResponsesInstructions(ctx, c)
+	require.False(t, canRelease)
+	require.NotNil(t, releaseEcho)
+	defer releaseEcho()
+	require.Equal(t, echo, openAIResponsesInstructionsEchoRestoreValue(c))
+	probe, closeProbe := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer closeProbe()
+	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+	releaseEcho()
+	require.Empty(t, openAIResponsesInstructionsEchoRestoreValue(c))
+	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+	finish()
+	require.NoError(t, pkghttputil.ReserveRequestBodyMemory(probe, limit))
+	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
 }
 
 func instructionsEchoUpstreamSSE(echo string) string {
