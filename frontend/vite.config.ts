@@ -2,6 +2,7 @@ import { defineConfig, loadEnv, Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import checker from 'vite-plugin-checker'
 import { resolve } from 'path'
+import { i18nBuildChecks } from './scripts/i18n-build-checks'
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
@@ -84,12 +85,18 @@ export default defineConfig(({ mode }) => {
   const devPort = Number(env.VITE_DEV_PORT || 3000)
 
   return {
+    // Older runtime bundles also need the AST compiler enabled. This does not
+    // enable eval and is harmless with v10+ where JIT is always enabled.
+    define: {
+      __INTLIFY_JIT_COMPILATION__: true
+    },
     plugins: [
       vue(),
       checker({
         vueTsc: true
       }),
-      injectPublicSettings(backendUrl)
+      injectPublicSettings(backendUrl),
+      i18nBuildChecks()
     ],
   resolve: {
     alias: {

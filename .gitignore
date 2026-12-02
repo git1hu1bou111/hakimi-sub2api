@@ -122,6 +122,10 @@ tests
 CLAUDE.md
 .claude
 scripts
+!frontend/scripts/
+frontend/scripts/*
+!frontend/scripts/i18n-build-checks.ts
+!frontend/scripts/check-i18n-bundle.mjs
 !backend/scripts/
 !backend/scripts/resolve-version.sh
 .code-review-state
