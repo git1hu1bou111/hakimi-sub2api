@@ -12,6 +12,7 @@ export interface BalanceRegisterRow {
   qualified_day: string | null
   qualified_spend: number | null
   daily_spend: number[]
+  spend_3d?: number
   spend_24h: number
   hours_remaining: number | null
   last_used_at: string | null

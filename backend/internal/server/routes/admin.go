@@ -140,6 +140,12 @@ func registerBalanceRegisterRoutes(admin *gin.RouterGroup, h *handler.Handlers) 
 	group := admin.Group("/balance-register")
 	group.Use(func(c *gin.Context) {
 		c.Header("Cache-Control", "private, no-store")
+		// This manual operator checklist is available only in a signed-in admin session.
+		// AdminAuth has already checked the current user's role and active status.
+		if c.GetString("auth_method") != service.AuditAuthMethodJWT {
+			middleware.AbortWithError(c, 403, "FORBIDDEN", "Signed-in administrator required")
+			return
+		}
 		c.Next()
 	})
 	b := h.Admin.BalanceRegister

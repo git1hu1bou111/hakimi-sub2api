@@ -13,7 +13,10 @@ type Store struct{ db *sql.DB }
 
 func New(db *sql.DB) *Store { return &Store{db: db} }
 
-const bucketWidth = 5 * time.Minute
+const (
+	bucketWidth     = 5 * time.Minute // Already persisted; independent from the refresh schedule.
+	refreshInterval = 30 * time.Minute
+)
 
 var beijing = time.FixedZone("Asia/Shanghai", 8*60*60)
 
@@ -26,14 +29,18 @@ func midnight(t time.Time) time.Time {
 // Each batch and its cursor commit together; stopping a canary never loses work.
 func (s *Store) Run(ctx context.Context) {
 	for ctx.Err() == nil {
+		now := time.Now()
 		batchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		backlog, err := s.Refresh(batchCtx, time.Now())
+		backlog, err := s.Refresh(batchCtx, now)
 		cancel()
-		delay := 30 * time.Second
+		// For Shanghai (UTC+8), these UTC half-hour boundaries are local :00 and :30.
+		// Use the start of this work cycle to avoid skipping a boundary on slow I/O.
+		delay := time.Until(now.Truncate(refreshInterval).Add(refreshInterval))
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("balance register refresh failed", "err", err)
+			delay = min(delay, time.Minute)
 		} else if backlog {
-			delay = time.Second
+			delay = min(delay, time.Second)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -45,7 +52,7 @@ func (s *Store) Run(ctx context.Context) {
 	}
 }
 
-// Refresh snapshots completed five-minute intervals; the window end in the API is exclusive.
+// Refresh advances five-minute storage buckets to a completed half-hour; the window end in the API is exclusive.
 func (s *Store) Refresh(ctx context.Context, now time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -61,7 +68,8 @@ func (s *Store) Refresh(ctx context.Context, now time.Time) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	end := now.Truncate(bucketWidth)
+	end := now.Truncate(refreshInterval)
+	repairDue := !lastRepair.Valid || lastRepair.Time.Before(end)
 	start := midnight(now).AddDate(0, 0, -2)
 	from := through.Time
 	if from.Before(start) {
@@ -75,7 +83,7 @@ func (s *Store) Refresh(ctx context.Context, now time.Time) (bool, error) {
 		// A record can commit after its usage timestamp. Recompute the previous
 		// completed bucket on normal ticks as well as repairing older ranges.
 		readFrom := from
-		if until.Equal(end) && until.Sub(from) <= bucketWidth && from.Add(-bucketWidth).After(start) {
+		if until.Equal(end) && until.Sub(from) <= refreshInterval && !from.Add(-bucketWidth).Before(start) {
 			readFrom = from.Add(-bucketWidth)
 		}
 		if err = s.rebuild(ctx, tx, readFrom, until); err != nil {
@@ -84,11 +92,11 @@ func (s *Store) Refresh(ctx context.Context, now time.Time) (bool, error) {
 		if _, err = tx.ExecContext(ctx, `UPDATE admin_balance_register_cursor SET through_at=$1 WHERE singleton`, until); err != nil {
 			return false, err
 		}
-		return until.Before(end), tx.Commit()
+		return until.Before(end) || repairDue, tx.Commit()
 	}
 	// Revisit recent history to pick up delayed inserts, transactions committed out of ID order
 	// and corrected usage. One bounded slice per interval keeps the gateway write path independent.
-	if !lastRepair.Valid || now.Sub(lastRepair.Time) >= 15*time.Minute {
+	if repairDue {
 		from = repair.Time
 		if from.Before(start) || !from.Before(end) {
 			from = start
@@ -105,7 +113,13 @@ func (s *Store) Refresh(ctx context.Context, now time.Time) (bool, error) {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM admin_balance_spend_5m WHERE bucket<$1`, start); err != nil {
 			return false, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE admin_balance_register_cursor SET repair_from=$1,repaired_at=$2 WHERE singleton`, until, now); err != nil {
+		nextRepair := until
+		if !until.Before(end) {
+			// Reset when this sweep first catches up; by the next scheduled run the
+			// end will already have advanced, so testing only on the next run never wraps.
+			nextRepair = start
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE admin_balance_register_cursor SET repair_from=$1,repaired_at=$2 WHERE singleton`, nextRepair, end); err != nil {
 			return false, err
 		}
 		return false, tx.Commit()

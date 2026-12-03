@@ -13,20 +13,21 @@ import (
 var ErrConflict = errors.New("balance register entry has changed")
 
 type Row struct {
-	UserID         int64      `json:"user_id"`
-	Username       string     `json:"username"`
-	Email          string     `json:"email"`
-	Balance        float64    `json:"balance"`
-	Source         string     `json:"source"`
-	RegisteredAt   time.Time  `json:"registered_at"`
-	QualifiedDay   *string    `json:"qualified_day"`
-	QualifiedSpend *float64   `json:"qualified_spend"`
-	DailySpend     []float64  `json:"daily_spend"`
-	Spend24h       float64    `json:"spend_24h"`
-	HoursRemaining *float64   `json:"hours_remaining"`
-	LastUsedAt     *time.Time `json:"last_used_at"`
-	CheckedAt      *time.Time `json:"checked_at"`
-	CheckedToday   bool       `json:"checked_today"`
+	UserID         int64       `json:"user_id"`
+	Username       string      `json:"username"`
+	Email          string      `json:"email"`
+	Balance        float64     `json:"balance"`
+	Source         string      `json:"source"`
+	RegisteredAt   time.Time   `json:"registered_at"`
+	QualifiedDay   *string     `json:"qualified_day"`
+	QualifiedSpend *float64    `json:"qualified_spend"`
+	DailySpend     []float64   `json:"daily_spend"`
+	Spend3d        json.Number `json:"spend_3d"`
+	Spend24h       float64     `json:"spend_24h"`
+	HoursRemaining *float64    `json:"hours_remaining"`
+	LastUsedAt     *time.Time  `json:"last_used_at"`
+	CheckedAt      *time.Time  `json:"checked_at"`
+	CheckedToday   bool        `json:"checked_today"`
 }
 type Summary struct {
 	All     int `json:"all"`
@@ -46,20 +47,22 @@ type List struct {
 
 const listSQL = `
 WITH clock AS (
- SELECT through_at AS cutoff FROM admin_balance_register_cursor WHERE singleton
+ -- A rolling upgrade can leave the old five-minute worker running briefly.
+ -- Only publish complete half-hour snapshots, even while that worker advances the shared cursor.
+ SELECT date_bin('30 minutes',through_at,timestamptz '2000-01-01 00:00Z') AS cutoff FROM admin_balance_register_cursor WHERE singleton
 ), m AS (
- SELECT s.user_id,
+ SELECT s.user_id, sum(spend) AS spend3d,
    coalesce(sum(spend) FILTER(WHERE bucket<$2),0) AS day0,
    coalesce(sum(spend) FILTER(WHERE bucket>=$2 AND bucket<$3),0) AS day1,
    coalesce(sum(spend) FILTER(WHERE bucket>=$3),0) AS day2,
    coalesce(sum(spend) FILTER(WHERE bucket>=clock.cutoff-interval '24 hours'),0) AS spend24
  FROM admin_balance_spend_5m s JOIN admin_balance_register enrolled ON enrolled.user_id=s.user_id AND enrolled.removed_at IS NULL CROSS JOIN clock
- WHERE bucket >= $1 AND bucket < clock.cutoff GROUP BY s.user_id
+ WHERE bucket >= $1 AND bucket < $4 AND bucket < clock.cutoff GROUP BY s.user_id
 ), rows AS MATERIALIZED (
  SELECT u.id AS user_id,u.username,u.email,u.balance,r.source,r.registered_at,
  r.qualified_day::text,r.qualified_spend,r.checked_at,coalesce(r.checked_at >= $3 AND r.checked_at < $4,false) AS checked_today,
  json_build_array(coalesce(m.day0,0),coalesce(m.day1,0),coalesce(m.day2,0)) AS daily_spend,
- coalesce(m.spend24,0) AS spend_24h, greatest(u.balance,0)*24/nullif(m.spend24,0) AS hours_remaining
+ coalesce(m.spend3d,0) AS spend_3d,coalesce(m.spend24,0) AS spend_24h, greatest(u.balance,0)*24/nullif(m.spend24,0) AS hours_remaining
  FROM admin_balance_register r JOIN users u ON u.id=r.user_id
  LEFT JOIN m ON m.user_id=r.user_id WHERE r.removed_at IS NULL AND u.deleted_at IS NULL AND u.role='user'
 ), filtered AS MATERIALIZED (
@@ -86,7 +89,7 @@ func (s *Store) List(ctx context.Context, now time.Time, filter, search string, 
 	if err := json.Unmarshal(raw, &out.Items); err != nil {
 		return out, fmt.Errorf("decode balance register: %w", err)
 	}
-	out.Syncing = out.AsOf == nil || out.AsOf.Before(now.Truncate(bucketWidth).Add(-bucketWidth))
+	out.Syncing = out.AsOf == nil || out.AsOf.Before(now.Truncate(refreshInterval))
 	return out, nil
 }
 

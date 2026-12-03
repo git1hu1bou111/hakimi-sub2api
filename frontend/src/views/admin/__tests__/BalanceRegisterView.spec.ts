@@ -28,20 +28,79 @@ const mountView = () => mount(View, { global: { stubs: { UserManagementTabs: tru
 describe('admin balance register', () => {
   beforeEach(() => {
     vi.resetAllMocks()
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date(now))
     users = [{ ...row }]
     api.list.mockImplementation(async () => ({
       items: users, page: 1, page_size: 20, total: users.length, summary: { all: users.length, low: 0, checked: 0 },
       dates: ['2026-12-02', '2026-12-03', '2026-12-04'], as_of: now, syncing: false
     } satisfies BalanceRegisterPage))
   })
-  afterEach(() => vi.useRealTimers())
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
 
-  it('uses the timestamp of the actual removal for undo and preserves a 300-dollar qualifying day', async () => {
+  it('shows one currency amount and prefers the server total, including zero, over legacy daily data', async () => {
+    users = [
+      { ...row, spend_3d: 1208.45 },
+      { ...row, user_id: 13, spend_3d: 0 },
+      { ...row, user_id: 14 }
+    ]
+    const view = mountView()
+    await flushPromises()
+    expect(view.findAll('.spend .tabular-nums').map(cell => cell.text())).toEqual(['$1,208.45', '$0.00', '$353.40'])
+    expect(view.get('thead').text()).toContain('admin.balanceRegister.spend3d')
+    expect(view.get('thead').text()).not.toContain('12/02')
+    expect(view.find('.day').exists()).toBe(false)
+    expect(view.get('.footer').text()).toContain('admin.balanceRegister.refreshCadence')
+    expect(view.get('.footer').text()).toContain('admin.balanceRegister.asOf')
+    view.unmount()
+  })
+
+  it('refreshes immediately on demand and starts a full 30-minute wait after that load', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const view = mountView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(29 * 60_000)
+    expect(api.list).toHaveBeenCalledTimes(1)
+    await view.get('[aria-label="admin.balanceRegister.refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.list).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(30 * 60_000 - 1)
+    expect(api.list).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(api.list).toHaveBeenCalledTimes(3)
+    view.unmount()
+  })
+
+  it('pauses hidden-tab polling, resumes once if overdue and keeps the remaining wait if fresh', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const view = mountView()
+    await flushPromises()
+    const setHidden = (value: boolean) => {
+      hidden.mockReturnValue(value)
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+    setHidden(true)
+    await vi.advanceTimersByTimeAsync(35 * 60_000)
+    expect(api.list).toHaveBeenCalledTimes(1)
+    setHidden(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(api.list).toHaveBeenCalledTimes(2)
+    setHidden(true)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    setHidden(false)
+    await vi.advanceTimersByTimeAsync(19 * 60_000)
+    expect(api.list).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api.list).toHaveBeenCalledTimes(3)
+    view.unmount()
+    await vi.advanceTimersByTimeAsync(31 * 60_000)
+    expect(api.list).toHaveBeenCalledTimes(3)
+  })
+
+  it('uses the timestamp of the actual removal for undo', async () => {
     api.remove.mockImplementation(async () => { users = []; return { removed_at: now } })
     const view = mountView()
     await flushPromises()
-    expect(view.find('.day.hit').text()).toBe('300')
     await view.get('.remove-action').trigger('click')
     await flushPromises()
     expect(api.remove).toHaveBeenCalledWith(12)
@@ -61,6 +120,7 @@ describe('admin balance register', () => {
     await view.get('.detail-row button').trigger('click')
     await flushPromises()
     expect(api.check).toHaveBeenCalledWith(12, true)
+    expect(api.list).toHaveBeenCalledTimes(2)
     await view.findAll('.filter')[1].trigger('click')
     await flushPromises()
     expect(api.list.mock.lastCall?.[0].filter).toBe('low')

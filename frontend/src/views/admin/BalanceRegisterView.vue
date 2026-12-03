@@ -83,7 +83,7 @@
             <caption class="sr-only">{{ label('list') }} · {{ label('sort') }}</caption>
             <thead><tr>
               <th>{{ label('customer') }}</th><th>{{ label('remaining') }}</th><th>{{ label('balance') }}</th>
-              <th><span>{{ label('daily') }}</span><span class="days mt-1"><small v-for="d in data.dates" :key="d">{{ monthDay(d) }}</small></span></th>
+              <th>{{ label('spend3d') }}</th>
               <th>{{ label('lastUse') }}</th><th>{{ label('actions') }}</th>
             </tr></thead>
             <tbody v-for="user in data.items" :key="user.user_id">
@@ -99,11 +99,8 @@
                   <small v-if="user.checked_today" class="block text-emerald-700 dark:text-emerald-400">{{ label('checked') }}</small>
                 </td>
                 <td class="balance"><span class="mobile-label">{{ label('balance') }}</span><span class="font-semibold tabular-nums">{{ money(user.balance) }}</span></td>
-                <td class="spend"><span class="mobile-label">{{ label('daily') }}</span><span class="days">
-                  <span v-for="(amount, i) in user.daily_spend" :key="i" class="min-w-0">
-                    <small class="mobile-date">{{ monthDay(data.dates[i]) }}</small>
-                    <span :class="['day', { hit: amount >= 300 }]">{{ dailyMoney(amount) }}</span>
-                  </span></span></td>
+                <td class="spend"><span class="mobile-label">{{ label('spend3d') }}</span>
+                  <span class="font-medium tabular-nums">{{ money(threeDaySpend(user)) }}</span></td>
                 <td class="last"><span class="mobile-label">{{ label('lastUse') }}</span><time v-if="user.last_used_at" :datetime="user.last_used_at">{{ timestamp(user.last_used_at) }}</time><span v-else>{{ label('noUsage') }}</span></td>
                 <td class="row-actions"><div class="flex flex-wrap gap-x-3 gap-y-1">
                   <button class="text-action" :aria-expanded="selected === user.user_id" @click="selected = selected === user.user_id ? null : user.user_id">
@@ -130,7 +127,7 @@
           </table>
         </template>
         <div class="footer">
-          <span><i class="mr-1 inline-block h-2 w-2 rounded-sm bg-emerald-500"></i>{{ label('threshold') }}</span>
+          <span>{{ label('refreshCadence', { minutes: refreshMinutes }) }}</span>
           <button class="text-action" :aria-expanded="showRules" @click="showRules = !showRules">{{ label('ruleTitle') }}</button>
           <span v-if="data?.as_of">{{ label('asOf', { time: timestamp(data.as_of) }) }}</span>
         </div>
@@ -189,16 +186,17 @@ let listRequest: AbortController | undefined
 let candidateRequest: AbortController | undefined
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let candidateTimer: ReturnType<typeof setTimeout> | undefined
+const refreshMinutes = 30
+const refreshInterval = refreshMinutes * 60_000
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
+let nextRefreshAt = Date.now() + refreshInterval
 let disposed = false
 
 const currency = computed(() => new Intl.NumberFormat(locale.value, { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' }))
-const decimal = computed(() => new Intl.NumberFormat(locale.value, { maximumFractionDigits: 2 }))
 const stamp = computed(() => new Intl.DateTimeFormat(locale.value, { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }))
 const money = (value: number) => currency.value.format(value)
-const dailyMoney = (value: number) => value < 300 && value >= 299.995 ? '<300' : decimal.value.format(value)
+const threeDaySpend = (row: BalanceRegisterRow) => row.spend_3d ?? row.daily_spend.reduce((sum, spend) => sum + spend, 0)
 const timestamp = (value: string) => stamp.value.format(new Date(value))
-const monthDay = (value: string) => value.slice(5).replace('-', '/')
 function hours(value: number | null) {
   if (value === null) return label('noEstimate')
   if (value > 0 && value < 0.1) return label('lessHour')
@@ -206,6 +204,7 @@ function hours(value: number | null) {
 }
 
 async function load(quiet = false) {
+  clearTimeout(refreshTimer)
   listRequest?.abort()
   const request = new AbortController()
   listRequest = request
@@ -224,7 +223,12 @@ async function load(quiet = false) {
   } catch {
     if (!request.signal.aborted && (!quiet || !data.value)) loadError.value = true
   } finally {
-    if (!request.signal.aborted) loading.value = false
+    if (!request.signal.aborted) {
+      listRequest = undefined
+      loading.value = false
+      nextRefreshAt = Date.now() + refreshInterval
+      scheduleRefresh()
+    }
   }
 }
 function setFilter(next: RegisterFilter) {
@@ -237,12 +241,14 @@ watch(searchText, value => {
 })
 watch([filter, page, search], () => load(), { immediate: true })
 
-async function refreshVisible() {
-  if (disposed) return
-  if (!document.hidden && !loading.value && !saving.value && !pickerOpen.value) await load(!!data.value)
-  if (!disposed) refreshTimer = setTimeout(refreshVisible, data.value?.syncing ? 15000 : 60000)
+function scheduleRefresh() {
+  clearTimeout(refreshTimer)
+  if (disposed || document.hidden || listRequest || saving.value) return
+  refreshTimer = setTimeout(() => {
+    if (!document.hidden && !saving.value) void load(!!data.value)
+  }, Math.max(0, nextRefreshAt - Date.now()))
 }
-onMounted(() => { refreshTimer = setTimeout(refreshVisible, 15000) })
+onMounted(() => document.addEventListener('visibilitychange', scheduleRefresh))
 
 function togglePicker() {
   pickerOpen.value = !pickerOpen.value
@@ -289,6 +295,7 @@ async function mutate(write: () => Promise<void>) {
     }
   } finally {
     saving.value = false
+    scheduleRefresh()
   }
 }
 function registerUser(user: BalanceRegisterCandidate) {
@@ -330,6 +337,7 @@ function toggleCheck(user: BalanceRegisterRow) {
 }
 onBeforeUnmount(() => {
   disposed = true
+  document.removeEventListener('visibilitychange', scheduleRefresh)
   clearTimeout(refreshTimer)
   listRequest?.abort()
   candidateRequest?.abort()
@@ -347,7 +355,7 @@ onBeforeUnmount(() => {
 .mint { @apply bg-emerald-50 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300; }
 .gold { @apply bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300; }
 .blue { @apply bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300; }
-.muted, .mobile-label, .mobile-date, dt { @apply text-xs text-gray-500 dark:text-dark-300; }
+.muted, .mobile-label, dt { @apply text-xs text-gray-500 dark:text-dark-300; }
 .section-title { @apply border-l-4 border-primary-500 pl-2 font-semibold; }
 .filter { @apply rounded-lg px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:bg-gray-100 dark:text-dark-300 dark:hover:bg-dark-700; }
 .filter[aria-pressed=true] { @apply bg-primary-50 text-primary-700 dark:bg-primary-900/40 dark:text-primary-300; }
@@ -358,20 +366,17 @@ onBeforeUnmount(() => {
 .remove-action { @apply text-xs text-gray-500 hover:text-red-600 hover:underline disabled:opacity-50 dark:text-dark-300 dark:hover:text-red-300; }
 .roster-table { @apply w-full table-fixed text-left text-sm; }
 .roster-table th { @apply bg-gray-50 px-3 py-2 align-middle text-xs font-medium text-gray-500 dark:bg-dark-900 dark:text-dark-300; }
-.roster-table th:nth-child(1) { width:23%; }
+.roster-table th:nth-child(1) { width:25%; }
 .roster-table th:nth-child(2) { width:14%; }
 .roster-table th:nth-child(3) { width:14%; }
-.roster-table th:nth-child(4) { width:23%; }
-.roster-table th:nth-child(5) { width:12%; }
-.roster-table th:nth-child(6) { width:14%; }
+.roster-table th:nth-child(4) { width:16%; }
+.roster-table th:nth-child(5) { width:16%; }
+.roster-table th:nth-child(6) { width:15%; }
 .roster-table tbody { @apply border-t border-gray-100 dark:border-dark-700; }
 .user-row td { @apply px-3 py-3 align-middle; }
 .avatar { @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 font-semibold text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300; }
-.days { @apply grid grid-cols-3 gap-1 text-center tabular-nums; }
-.day { @apply inline-block max-w-full break-all rounded px-0.5 text-xs; }
-.hit { @apply bg-emerald-50 font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300; }
 .low-badge { @apply mt-0.5 inline-block rounded bg-amber-50 px-1.5 text-xs text-amber-700 dark:bg-amber-900/30 dark:text-amber-300; }
-.mobile-label, .mobile-date { display:none; }
+.mobile-label { display:none; }
 .detail-row td { @apply bg-gray-50 px-4 py-3 dark:bg-dark-900/70; }
 .detail-head { @apply mb-2; }
 .detail-grid { @apply grid grid-cols-2 gap-3 text-sm md:grid-cols-3; }
@@ -392,7 +397,7 @@ onBeforeUnmount(() => {
   .balance { grid-area:balance; }
   .last { grid-area:last; }
   .spend { grid-area:spend; }
-  .mobile-label,.mobile-date { @apply mb-0.5 block; }
+  .mobile-label { @apply mb-0.5 block; }
 }
 @container (max-width: 600px) {
   .stats { @apply grid-cols-2; }
@@ -402,7 +407,6 @@ onBeforeUnmount(() => {
   .stat-icon { @apply h-5 w-5; }
   .stat-icon :deep(svg) { @apply h-4 w-4; }
   .detail-grid { @apply grid-cols-1; }
-  .days { @apply gap-0; }
   .footer>span:last-child { @apply ml-0; }
 }
 </style>
