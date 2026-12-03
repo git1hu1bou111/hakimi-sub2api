@@ -41,6 +41,7 @@ func RegisterAdminRoutes(
 
 		// 用户管理
 		registerUserManagementRoutes(admin, h)
+		registerBalanceRegisterRoutes(admin, h)
 
 		// 分组管理
 		registerGroupRoutes(admin, h)
@@ -133,6 +134,21 @@ func RegisterAdminRoutes(
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
 	}
+}
+
+func registerBalanceRegisterRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	group := admin.Group("/balance-register")
+	group.Use(func(c *gin.Context) {
+		c.Header("Cache-Control", "private, no-store")
+		c.Next()
+	})
+	b := h.Admin.BalanceRegister
+	group.GET("", b.List)
+	group.GET("/candidates", b.Candidates)
+	group.PUT("/:id", b.Register)
+	group.DELETE("/:id", b.Remove)
+	group.PUT("/:id/restore", b.Restore)
+	group.PUT("/:id/check", b.Check)
 }
 
 func registerPromptAuditRoutes(admin *gin.RouterGroup, h *handler.Handlers) {

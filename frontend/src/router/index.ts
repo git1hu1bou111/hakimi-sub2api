@@ -486,6 +486,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/users/balance-register',
+    name: 'AdminBalanceRegister',
+    component: () => import('@/views/admin/BalanceRegisterView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'High-spend balances',
+      titleKey: 'admin.balanceRegister.title',
+      descriptionKey: 'admin.balanceRegister.description'
+    }
+  },
+  {
     path: '/admin/groups',
     name: 'AdminGroups',
     component: () => import('@/views/admin/GroupsView.vue'),
