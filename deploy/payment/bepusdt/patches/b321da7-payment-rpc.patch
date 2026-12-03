@@ -1,0 +1,941 @@
+--- a/app/task/evm.go
++++ b/app/task/evm.go
+@@ -3,9 +3,8 @@
+ import (
+ 	"bytes"
+ 	"context"
+-	"errors"
++	"encoding/json"
+ 	"fmt"
+-	"io"
+ 	"math/big"
+ 	"net/http"
+ 	"strings"
+@@ -21,7 +20,6 @@
+ 	blockapi "github.com/v03413/bepusdt/app/core"
+ 	"github.com/v03413/bepusdt/app/log"
+ 	"github.com/v03413/bepusdt/app/model"
+-	"github.com/v03413/bepusdt/app/utils"
+ )
+ 
+ const (
+@@ -48,7 +46,8 @@
+ 	Native           evmNative
+ 	Client           *http.Client
+ 	blockScanQueue   *chanx.UnboundedChan[evmBlock]
+-	LookbackInterval time.Duration // 回溯时每批入队的间隔，控制 RPC 调用速率；默认 500ms
++	LookbackBoundary func(int64, int64, string) (int64, int64) // Optional boundary resolver; defaults to the existing API.
++	LookbackInterval time.Duration                             // 回溯时每批入队的间隔，控制 RPC 调用速率；默认 500ms
+ }
+ 
+ type evmBlock struct {
+@@ -80,21 +79,22 @@
+ 
+ 	defer resp.Body.Close()
+ 
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		log.Task.Warn("Error reading response body:", err)
+-
+-		return
+-	}
+-
+-	var res = gjson.ParseBytes(body)
+-	if !res.IsObject() {
+-		log.Task.Warn(fmt.Sprintf("EVM 数据解析错误(%s): %s", e.Network, string(body)))
+-
+-		return
+-	}
+-
+-	var now = utils.HexStr2Int(res.Get("result").String()).Int64() - e.Block.RollDelayOffset
++	body, err := readEVMRPCResponse(resp)
++	if err != nil {
++		log.Task.Warn("eth_blockNumber response error:", err)
++		return
++	}
++	result, err := evmRPCResult(gjson.ParseBytes(body), 1)
++	if err != nil {
++		log.Task.Warn("eth_blockNumber response error:", err)
++		return
++	}
++	head, err := evmQuantity(result)
++	if err != nil {
++		log.Task.Warn("eth_blockNumber quantity error:", err)
++		return
++	}
++	var now = head - e.Block.RollDelayOffset
+ 	if now <= 0 {
+ 
+ 		return
+@@ -131,8 +131,8 @@
+ 		return
+ 	}
+ 
+-	startAt, endAt, ok := getLookbackUnix(model.Network(e.Network))
+-	if !ok {
++	startAt, endAt, ids := lookbackCandidateWindow(model.Network(e.Network))
++	if len(ids) == 0 {
+ 		return
+ 	}
+ 
+@@ -141,7 +141,17 @@
+ 		interval = time.Millisecond * 300
+ 	}
+ 
+-	start, end := blockapi.New().GetBoundaryHeights(startAt, endAt, e.Network)
++	resolve := e.LookbackBoundary
++	if resolve == nil {
++		resolve = blockapi.New().GetBoundaryHeights
++	}
++	start, end := resolve(startAt, endAt, e.Network)
++	if start <= 0 || end < start {
++		log.Task.Warn(fmt.Sprintf("EVM lookback boundary unavailable (%s): %d-%d; retry next interval", e.Network, start, end))
++		return
++	}
++	// Preserve one-time scheduling, but never consume the marker on a failed API call.
++	markLookbackOrdersDone(ids)
+ 	for i := start; i <= end; i += blockParseMaxNum {
+ 		select {
+ 		case <-ctx.Done():
+@@ -176,7 +186,7 @@
+ 			return
+ 		case n := <-e.blockScanQueue.Out:
+ 			if err := p.Invoke(n); err != nil {
+-				e.blockScanQueue.In <- n
++				e.retryBlock(n)
+ 
+ 				log.Task.Warn("Evm Block Dispatch Error invoking process block:", err)
+ 			}
+@@ -187,89 +197,69 @@
+ func (e *evm) getBlockByNumber(a any) {
+ 	b, ok := a.(evmBlock)
+ 	if !ok {
+-		log.Task.Warn("Evm Block Parse Error: expected []int64, got", a)
+-
+-		return
+-	}
+-
++		log.Task.Warn("Evm Block Parse Error: expected evmBlock, got", a)
++		return
++	}
++	if b.From <= 0 || b.To < b.From {
++		log.Task.Warn("EVM discarded invalid block range:", b.From, b.To)
++		return
++	}
++	if err := e.scanEVMBlock(b); err != nil {
++		conf.RecordFailure(e.Network)
++		log.Task.Warn(fmt.Sprintf("EVM scan failed (%s) %d-%d: %v", e.Network, b.From, b.To, err))
++		e.retryBlock(b)
++	}
++}
++
++func (e *evm) scanEVMBlock(b evmBlock) error {
++	if b.From <= 0 || b.To < b.From {
++		return fmt.Errorf("invalid EVM block range")
++	}
+ 	items := make([]string, 0)
+ 	for i := b.From; i <= b.To; i++ {
+ 		items = append(items, fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["0x%x",%t],"id":%d}`, i, e.Native.Parse, i))
+ 	}
+-
+ 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+ 	defer cancel()
+-
+-	req, err := http.NewRequestWithContext(ctx, "POST", e.rpcEndpoint(), bytes.NewBuffer([]byte(fmt.Sprintf(`[%s]`, strings.Join(items, ",")))))
+-	if err != nil {
+-		log.Task.Warn("Error creating request:", err)
+-
+-		return
+-	}
+-
++	req, err := http.NewRequestWithContext(ctx, "POST", e.rpcEndpoint(), bytes.NewBufferString("["+strings.Join(items, ",")+"]"))
++	if err != nil {
++		return fmt.Errorf("create block RPC request: %w", err)
++	}
+ 	req.Header.Set("Content-Type", "application/json")
+ 	resp, err := e.Client.Do(req)
+ 	if err != nil {
+-		conf.RecordFailure(e.Network)
+-		e.blockScanQueue.In <- b
+-		log.Task.Warn("eth_getBlockByNumber Error sending request:", err)
+-
+-		return
+-	}
+-
+-	defer resp.Body.Close()
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		conf.RecordFailure(e.Network)
+-		e.blockScanQueue.In <- b
+-		log.Task.Warn("eth_getBlockByNumber Error reading response body:", err)
+-
+-		return
+-	}
+-
+-	conf.RecordSuccess(e.Network, cast.ToString(b.To))
+-
++		return fmt.Errorf("read block RPC: %w", err)
++	}
++	body, err := readEVMRPCResponse(resp)
++	resp.Body.Close()
++	if err != nil {
++		return err
++	}
++	blocks, err := parseEVMBlockBatch(body, b, e.Native.Parse)
++	if err != nil {
++		return err
++	}
+ 	nativeTransfers := make([]transfer, 0)
+-	blockTimestamp := make(map[string]time.Time)
+-	for _, itm := range gjson.ParseBytes(body).Array() {
+-		if itm.Get("error").Exists() {
+-			conf.RecordFailure(e.Network)
+-			e.blockScanQueue.In <- b
+-			log.Task.Warn(fmt.Sprintf("%s eth_getBlockByNumber response error %s", e.Network, itm.Get("error").String()))
+-
+-			return
+-		}
+-
+-		timestamp := utils.HexStr2Int(itm.Get("result.timestamp").String()).Int64()
+-		blockTime := time.Unix(timestamp, 0)
+-		blockNumHex := itm.Get("result.number").String()
+-		blockTimestamp[blockNumHex] = blockTime
+-
+-		var array = itm.Get("result.transactions").Array()
+-		if e.Native.Parse && len(array) != 0 {
+-
+-			nativeTransfers = append(nativeTransfers, e.parseNativeTransfer(array, int(utils.HexStr2Int(blockNumHex).Int64()), blockTime)...)
+-		}
+-	}
+-
++	blockTimestamp := make(map[string]time.Time, len(blocks))
++	for _, block := range blocks {
++		blockTimestamp[fmt.Sprintf("0x%x", block.number)] = block.at
++		if e.Native.Parse {
++			nativeTransfers = append(nativeTransfers, e.parseNativeTransfer(block.transactions, int(block.number), block.at)...)
++		}
++	}
+ 	transfers, err := e.parseEventTransfer(b, blockTimestamp)
+ 	if err != nil {
+-		conf.RecordFailure(e.Network)
+-		e.blockScanQueue.In <- b
+-		log.Task.Warn("Evm Block Parse Error parsing block transfer:", err)
+-
+-		return
+-	}
+-
++		return err
++	}
+ 	if len(nativeTransfers) > 0 {
+ 		transferQueue.In <- nativeTransfers
+ 	}
+ 	if len(transfers) > 0 {
+ 		transferQueue.In <- transfers
+ 	}
+-
++	conf.RecordSuccess(e.Network, cast.ToString(b.To))
+ 	log.Task.Info(fmt.Sprintf("区块扫描完成(%s): %d → %d 成功率：%s", e.Network, b.From, b.To, conf.GetSuccessRate(e.Network)))
++	return nil
+ }
+ 
+ func (e *evm) parseNativeTransfer(array []gjson.Result, num int, timestamp time.Time) []transfer {
+@@ -316,67 +306,71 @@
+ }
+ 
+ func (e *evm) parseEventTransfer(b evmBlock, timestamp map[string]time.Time) ([]transfer, error) {
++	contracts := registeredEVMContracts(e.Network)
++	if len(contracts) == 0 {
++		return nil, nil
++	}
++	post, err := json.Marshal(map[string]any{
++		"jsonrpc": "2.0", "method": "eth_getLogs", "id": 1,
++		"params": []any{map[string]any{"fromBlock": fmt.Sprintf("0x%x", b.From), "toBlock": fmt.Sprintf("0x%x", b.To), "address": contracts, "topics": []string{evmTransferEvent}}},
++	})
++	if err != nil {
++		return nil, err
++	}
++	resp, err := e.Client.Post(e.rpcEndpoint(), "application/json", bytes.NewReader(post))
++	if err != nil {
++		return nil, fmt.Errorf("eth_getLogs request: %w", err)
++	}
++	defer resp.Body.Close()
++	body, err := readEVMRPCResponse(resp)
++	if err != nil {
++		return nil, err
++	}
++	result, err := evmRPCResult(gjson.ParseBytes(body), 1)
++	if err != nil {
++		return nil, err
++	}
++	return e.parseEVMEventLogs(result, b, timestamp, contracts)
++}
++
++func (e *evm) parseEVMEventLogs(result gjson.Result, b evmBlock, timestamp map[string]time.Time, contracts []string) ([]transfer, error) {
++	if !result.IsArray() {
++		return nil, fmt.Errorf("eth_getLogs result is not an array")
++	}
++	allowed := make(map[string]bool, len(contracts))
++	for _, contract := range contracts {
++		allowed[contract] = true
++	}
+ 	transfers := make([]transfer, 0)
+-	post := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x%x","toBlock":"0x%x","topics":["%s"]}],"id":1}`, b.From, b.To, evmTransferEvent))
+-	resp, err := e.Client.Post(e.rpcEndpoint(), "application/json", bytes.NewBuffer(post))
+-	if err != nil {
+-
+-		return transfers, errors.Join(errors.New("eth_getLogs Post Error"), err)
+-	}
+-
+-	defer resp.Body.Close()
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-
+-		return transfers, errors.Join(errors.New("eth_getLogs ReadAll Error"), err)
+-	}
+-
+-	data := gjson.ParseBytes(body)
+-	if data.Get("error").Exists() {
+-
+-		return transfers, errors.New(fmt.Sprintf("%s eth_getLogs response error %s", e.Network, data.Get("error").String()))
+-	}
+-
+-	for _, itm := range data.Get("result").Array() {
+-		to := itm.Get("address").String()
+-		tradeType, ok := model.GetContractTrade(to)
++	for _, item := range result.Array() {
++		contract := strings.ToLower(item.Get("address").String())
++		tradeType, known := model.GetContractTrade(contract)
++		num, nerr := evmQuantity(item.Get("blockNumber"))
++		_, ierr := evmQuantity(item.Get("logIndex"))
++		at, hasTime := timestamp[fmt.Sprintf("0x%x", num)]
++		topics := item.Get("topics").Array()
++		if !item.IsObject() || !allowed[contract] || !known || nerr != nil || ierr != nil || num < b.From || num > b.To || !hasTime || at.IsZero() || at.Unix() <= 0 || item.Get("removed").Bool() || !validEVMHex(item.Get("transactionHash").String(), 32) || !validEVMHex(item.Get("blockHash").String(), 32) || len(topics) != 3 || topics[0].String() != evmTransferEvent {
++			return nil, fmt.Errorf("invalid or unbound Transfer log")
++		}
++		if !validEVMHex(topics[1].String(), 32) || !validEVMHex(topics[2].String(), 32) || topics[1].String()[2:26] != strings.Repeat("0", 24) || topics[2].String()[2:26] != strings.Repeat("0", 24) || !validEVMHex(item.Get("data").String(), 32) {
++			return nil, fmt.Errorf("malformed Transfer log fields")
++		}
++		amount, ok := new(big.Int).SetString(item.Get("data").String()[2:], 16)
+ 		if !ok {
+-
++			return nil, fmt.Errorf("invalid Transfer amount")
++		}
++		if amount.Sign() == 0 {
+ 			continue
+ 		}
+-
+-		topics := itm.Get("topics").Array()
+-		if len(topics) < 3 {
+-
+-			continue
+-		}
+-
+-		if topics[0].String() != evmTransferEvent { // transfer event signature
+-
+-			continue
+-		}
+-
+-		from := fmt.Sprintf("0x%s", topics[1].String()[26:])
+-		recv := fmt.Sprintf("0x%s", topics[2].String()[26:])
+-		amount, ok := big.NewInt(0).SetString(itm.Get("data").String()[2:], 16)
+-		if !ok || amount.Sign() <= 0 {
+-
+-			continue
+-		}
+-
+ 		transfers = append(transfers, transfer{
+ 			Network:     e.Network,
+-			FromAddress: from,
+-			RecvAddress: recv,
+-			Amount:      decimal.NewFromBigInt(amount, model.GetContractDecimal(to)),
+-			TxHash:      itm.Get("transactionHash").String(),
+-			BlockNum:    cast.ToInt(itm.Get("blockNumber").String()),
+-			Timestamp:   timestamp[itm.Get("blockNumber").String()],
+-			TradeType:   tradeType,
++			FromAddress: "0x" + strings.ToLower(topics[1].String()[26:]),
++			RecvAddress: "0x" + strings.ToLower(topics[2].String()[26:]),
++			Amount:      decimal.NewFromBigInt(amount, model.GetContractDecimal(contract)),
++			TxHash:      strings.ToLower(item.Get("transactionHash").String()),
++			BlockNum:    int(num), Timestamp: at, TradeType: tradeType,
+ 		})
+ 	}
+-
+ 	return transfers, nil
+ }
+ 
+@@ -413,23 +407,24 @@
+ 
+ 		defer resp.Body.Close()
+ 
+-		body, err := io.ReadAll(resp.Body)
++		body, err := readEVMRPCResponse(resp)
+ 		if err != nil {
+-			log.Task.Warn("evm tradeConfirmHandle Error reading response body:", err)
+-
+-			return
+-		}
+-
+-		data := gjson.ParseBytes(body)
+-		if data.Get("error").Exists() {
+-			log.Task.Warn(fmt.Sprintf("%s eth_getTransactionReceipt response error %s", e.Network, data.Get("error").String()))
+-
+-			return
+-		}
+-
+-		if data.Get("result.status").String() == "0x1" {
++			log.Task.Warn("eth_getTransactionReceipt response error:", err)
++			return
++		}
++		result, err := evmRPCResult(gjson.ParseBytes(body), 1)
++		if err != nil || !result.IsObject() {
++			log.Task.Warn("eth_getTransactionReceipt invalid result:", err)
++			return
++		}
++		if !strings.EqualFold(result.Get("transactionHash").String(), o.RefHash) || !validEVMHex(result.Get("blockHash").String(), 32) {
++			log.Task.Warn("eth_getTransactionReceipt transaction binding mismatch")
++			return
++		}
++		if result.Get("status").String() == "0x1" {
+ 			markFinalConfirmed(o)
+ 		}
++
+ 	}
+ 
+ 	for _, order := range orders {
+--- a/app/task/transfer.go
++++ b/app/task/transfer.go
+@@ -294,6 +294,17 @@
+ }
+ 
+ func getLookbackUnix(network model.Network) (startAt, endAt int64, ok bool) {
++	startAt, endAt, ids := lookbackCandidateWindow(network)
++	if len(ids) == 0 {
++		return 0, 0, false
++	}
++	markLookbackOrdersDone(ids)
++	return startAt, endAt, true
++}
++
++// EVM callers defer marking until the boundary provider returns a valid range.
++// Other chains retain their existing getLookbackUnix scheduling behavior.
++func lookbackCandidateWindow(network model.Network) (startAt, endAt int64, ids []int64) {
+ 	trade := model.GetNetworkTrades(network)
+ 	if len(trade) == 0 {
+ 		return
+@@ -329,14 +340,16 @@
+ 		}
+ 	}
+ 
+-	ok = true
+-
+-	// 标记这批订单已回溯，后续不再重复触发
+ 	for _, o := range pending {
+-		lookbackDone.Store(o.ID, struct{}{})
+-	}
+-
++		ids = append(ids, o.ID)
++	}
+ 	return
++}
++
++func markLookbackOrdersDone(ids []int64) {
++	for _, id := range ids {
++		lookbackDone.Store(id, struct{}{})
++	}
+ }
+ 
+ func expireWaitingOrders() {
+--- /dev/null
++++ b/app/task/evm_rpc.go
+@@ -0,0 +1,143 @@
++package task
++
++import (
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/tidwall/gjson"
++	"github.com/v03413/bepusdt/app/model"
++)
++
++const evmRetryDelay = 500 * time.Millisecond
++
++// Never interpret a transport/protocol error as an empty, successfully scanned block.
++func readEVMRPCResponse(resp *http.Response) ([]byte, error) {
++	const maxResponseBytes = 64 << 20
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
++	if err != nil {
++		return nil, fmt.Errorf("read RPC response: %w", err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("RPC HTTP status %d", resp.StatusCode)
++	}
++	if len(body) > maxResponseBytes || !json.Valid(body) {
++		return nil, fmt.Errorf("invalid or oversized RPC JSON response")
++	}
++	return body, nil
++}
++
++func evmRPCResult(envelope gjson.Result, id int64) (gjson.Result, error) {
++	if !envelope.IsObject() || envelope.Get("jsonrpc").String() != "2.0" {
++		return gjson.Result{}, fmt.Errorf("invalid JSON-RPC envelope")
++	}
++	gotID := envelope.Get("id")
++	n, err := strconv.ParseInt(gotID.Raw, 10, 64)
++	if gotID.Type != gjson.Number || err != nil || n != id {
++		return gjson.Result{}, fmt.Errorf("JSON-RPC response ID mismatch")
++	}
++	if rpcError := envelope.Get("error"); rpcError.Exists() && rpcError.Type != gjson.Null {
++		return gjson.Result{}, fmt.Errorf("JSON-RPC error code %s", rpcError.Get("code").Raw)
++	}
++	result := envelope.Get("result")
++	if !result.Exists() || result.Type == gjson.Null {
++		return gjson.Result{}, fmt.Errorf("JSON-RPC result missing or null")
++	}
++	return result, nil
++}
++
++func evmQuantity(v gjson.Result) (int64, error) {
++	if v.Type != gjson.String || !strings.HasPrefix(v.Str, "0x") || len(v.Str) < 3 {
++		return 0, fmt.Errorf("invalid EVM quantity")
++	}
++	n, err := strconv.ParseInt(v.Str[2:], 16, 64)
++	if err != nil || n < 0 {
++		return 0, fmt.Errorf("invalid EVM quantity")
++	}
++	return n, nil
++}
++
++func validEVMHex(s string, size int) bool {
++	if !strings.HasPrefix(s, "0x") || len(s) != 2+2*size {
++		return false
++	}
++	_, err := hex.DecodeString(s[2:])
++	return err == nil
++}
++
++type checkedEVMBlock struct {
++	number       int64
++	at           time.Time
++	transactions []gjson.Result
++}
++
++func parseEVMBlockBatch(body []byte, requested evmBlock, native bool) ([]checkedEVMBlock, error) {
++	root := gjson.ParseBytes(body)
++	if !json.Valid(body) || !root.IsArray() || requested.From <= 0 || requested.To < requested.From {
++		return nil, fmt.Errorf("invalid block batch response")
++	}
++	items := root.Array()
++	if int64(len(items)) != requested.To-requested.From+1 {
++		return nil, fmt.Errorf("incomplete block batch response")
++	}
++	seen := make(map[int64]bool, len(items))
++	blocks := make([]checkedEVMBlock, 0, len(items))
++	for _, item := range items {
++		id, err := strconv.ParseInt(item.Get("id").Raw, 10, 64)
++		if err != nil || id < requested.From || id > requested.To || seen[id] {
++			return nil, fmt.Errorf("unexpected or duplicate block response ID")
++		}
++		result, err := evmRPCResult(item, id)
++		if err != nil || !result.IsObject() {
++			return nil, fmt.Errorf("invalid block response for %d: %v", id, err)
++		}
++		number, nerr := evmQuantity(result.Get("number"))
++		stamp, terr := evmQuantity(result.Get("timestamp"))
++		if nerr != nil || terr != nil || number != id || stamp <= 0 || !validEVMHex(result.Get("hash").String(), 32) {
++			return nil, fmt.Errorf("invalid block number, timestamp or hash for %d", id)
++		}
++		txs := result.Get("transactions")
++		if !txs.IsArray() {
++			return nil, fmt.Errorf("block transactions missing for %d", id)
++		}
++		for _, tx := range txs.Array() {
++			if native && !tx.IsObject() || !native && !validEVMHex(tx.String(), 32) {
++				return nil, fmt.Errorf("unexpected transaction format for block %d", id)
++			}
++		}
++		seen[id] = true
++		blocks = append(blocks, checkedEVMBlock{number: number, at: time.Unix(stamp, 0), transactions: txs.Array()})
++	}
++	return blocks, nil
++}
++
++// Include every registered token on this chain, not only currently enabled wallets.
++// Old orders and other-notify/MQTT consumers must remain visible.
++func registeredEVMContracts(network string) []string {
++	set := make(map[string]struct{})
++	for _, cfg := range model.GetAllTradeConfig() {
++		contract := strings.ToLower(cfg.Contract)
++		if string(cfg.Network) == network && !cfg.Native && validEVMHex(contract, 20) {
++			set[contract] = struct{}{}
++		}
++	}
++	contracts := make([]string, 0, len(set))
++	for contract := range set {
++		contracts = append(contracts, contract)
++	}
++	sort.Strings(contracts)
++	return contracts
++}
++
++func (e *evm) retryBlock(b evmBlock) {
++	// Failed RPCs are requeued by three workers. A delay bounds retry traffic even
++	// when an exhausted provider (or a local circuit breaker) responds immediately.
++	time.Sleep(evmRetryDelay)
++	e.blockScanQueue.In <- b
++}
+--- /dev/null
++++ b/app/task/evm_rpc_test.go
+@@ -0,0 +1,240 @@
++package task
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/smallnest/chanx"
++	"github.com/tidwall/gjson"
++	"github.com/v03413/bepusdt/app/conf"
++	applog "github.com/v03413/bepusdt/app/log"
++)
++
++type evmTestTransport func(*http.Request) (*http.Response, error)
++
++func (f evmTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func evmTestResponse(status int, body string) *http.Response {
++	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
++}
++
++func evmTestBlock(number int64) map[string]any {
++	return map[string]any{"jsonrpc": "2.0", "id": number, "result": map[string]any{
++		"number": fmt.Sprintf("0x%x", number), "timestamp": "0x6553f100", "hash": "0x" + strings.Repeat("1", 64), "transactions": []any{},
++	}}
++}
++
++func evmTestJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
++
++func evmTestTransfer(number int64) map[string]any {
++	return map[string]any{
++		"address": conf.UsdtBep20, "blockNumber": fmt.Sprintf("0x%x", number), "blockHash": "0x" + strings.Repeat("1", 64),
++		"transactionHash": "0x" + strings.Repeat("2", 64), "logIndex": "0x0", "removed": false,
++		"topics": []string{evmTransferEvent, "0x" + strings.Repeat("0", 24) + strings.Repeat("3", 40), "0x" + strings.Repeat("0", 24) + strings.Repeat("4", 40)},
++		"data":   "0x" + fmt.Sprintf("%064x", 1000),
++	}
++}
++
++func TestEVMHTTPAndEnvelopeValidation(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++	}{
++		{"monthly_capacity", 429, `{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Monthly capacity limit exceeded"}}`},
++		{"html_502", 502, `<html>Bad Gateway</html>`},
++		{"html_200", 200, `<html>Bad Gateway</html>`},
++		{"invalid_json", 200, `{"result":`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if _, err := readEVMRPCResponse(evmTestResponse(tc.status, tc.body)); err == nil {
++				t.Fatal("invalid HTTP response accepted")
++			}
++		})
++	}
++	for _, body := range []string{
++		`{"jsonrpc":"2.0","id":1,"result":null}`,
++		`{"jsonrpc":"2.0","id":1}`,
++		`{"jsonrpc":"2.0","id":2,"result":[]}`,
++		`{"jsonrpc":"2.0","id":1,"error":{"code":429}}`,
++		`{"id":1,"result":[]}`,
++	} {
++		if _, err := evmRPCResult(gjson.Parse(body), 1); err == nil {
++			t.Fatalf("invalid envelope accepted: %s", body)
++		}
++	}
++	if _, err := evmRPCResult(gjson.Parse(`{"jsonrpc":"2.0","id":1,"result":[]}`), 1); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestEVMBatchRequiresEveryRequestedBlock(t *testing.T) {
++	range2 := evmBlock{From: 100, To: 101}
++	if blocks, err := parseEVMBlockBatch([]byte(evmTestJSON([]any{evmTestBlock(101), evmTestBlock(100)})), range2, false); err != nil || len(blocks) != 2 {
++		t.Fatalf("valid reordered batch: %v", err)
++	}
++	for _, tc := range []struct {
++		name   string
++		change func([]map[string]any) any
++	}{
++		{"missing_block", func(v []map[string]any) any { return v[:1] }},
++		{"null_block", func(v []map[string]any) any { v[0]["result"] = nil; return v }},
++		{"wrong_id", func(v []map[string]any) any { v[0]["id"] = 102; return v }},
++		{"duplicate_id", func(v []map[string]any) any { v[1] = v[0]; return v }},
++		{"wrong_number", func(v []map[string]any) any { v[0]["result"].(map[string]any)["number"] = "0x65"; return v }},
++		{"missing_timestamp", func(v []map[string]any) any { delete(v[0]["result"].(map[string]any), "timestamp"); return v }},
++		{"zero_timestamp", func(v []map[string]any) any { v[0]["result"].(map[string]any)["timestamp"] = "0x0"; return v }},
++		{"missing_transactions", func(v []map[string]any) any { delete(v[0]["result"].(map[string]any), "transactions"); return v }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			v := tc.change([]map[string]any{evmTestBlock(100), evmTestBlock(101)})
++			if _, err := parseEVMBlockBatch([]byte(evmTestJSON(v)), range2, false); err == nil {
++				t.Fatal("invalid batch accepted")
++			}
++		})
++	}
++}
++
++func TestEVMLogFilterIncludesRegisteredContractsAndValidatesResponse(t *testing.T) {
++	contracts := registeredEVMContracts(conf.Bsc)
++	want := []string{conf.UsdtBep20, conf.UsdcBep20}
++	for _, contract := range want {
++		found := false
++		for _, got := range contracts {
++			found = found || got == strings.ToLower(contract)
++		}
++		if !found {
++			t.Fatalf("missing registered contract %s", contract)
++		}
++	}
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++		ok     bool
++	}{
++		{"valid_transfer", 200, evmTestJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "result": []any{evmTestTransfer(100)}}), true},
++		{"valid_empty", 200, `{"jsonrpc":"2.0","id":1,"result":[]}`, true},
++		{"http429", 429, `{"error":"exhausted"}`, false},
++		{"html", 200, `<html>Bad Gateway</html>`, false},
++		{"null", 200, `{"jsonrpc":"2.0","id":1,"result":null}`, false},
++		{"object", 200, `{"jsonrpc":"2.0","id":1,"result":{}}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e := evm{Network: conf.Bsc, Client: &http.Client{Transport: evmTestTransport(func(r *http.Request) (*http.Response, error) {
++				body, _ := io.ReadAll(r.Body)
++				request := gjson.ParseBytes(body)
++				filter := request.Get("params.0")
++				if request.Get("method").String() != "eth_getLogs" || filter.Get("address").Array() == nil || len(filter.Get("address").Array()) != len(contracts) {
++					t.Fatal("missing token address filter")
++				}
++				if filter.Get("topics.0").String() != evmTransferEvent || filter.Get("fromBlock").String() != "0x64" || filter.Get("toBlock").String() != "0x64" {
++					t.Fatal("request scope changed")
++				}
++				return evmTestResponse(tc.status, tc.body), nil
++			})}}
++			got, err := e.parseEventTransfer(evmBlock{100, 100}, map[string]time.Time{"0x64": time.Unix(1700000000, 0)})
++			if (err == nil) != tc.ok {
++				t.Fatalf("ok=%v, error=%v", tc.ok, err)
++			}
++			if tc.name == "valid_transfer" && (len(got) != 1 || got[0].BlockNum != 100 || got[0].Timestamp.Unix() != 1700000000) {
++				t.Fatalf("bad parsed transfer: %+v", got)
++			}
++		})
++	}
++}
++
++func TestEVMRejectsMalformedOrUnboundLogs(t *testing.T) {
++	e := evm{Network: conf.Bsc}
++	for _, tc := range []struct {
++		name   string
++		change func(map[string]any)
++	}{
++		{"short_topic", func(v map[string]any) { v["topics"] = []string{evmTransferEvent, "0x1", "0x2"} }},
++		{"bad_amount", func(v map[string]any) { v["data"] = "0xzz" }},
++		{"outside_block", func(v map[string]any) { v["blockNumber"] = "0x65" }},
++		{"removed", func(v map[string]any) { v["removed"] = true }},
++		{"unknown_contract", func(v map[string]any) { v["address"] = "0x" + strings.Repeat("8", 40) }},
++		{"bad_txhash", func(v map[string]any) { v["transactionHash"] = "0x1" }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			v := evmTestTransfer(100)
++			tc.change(v)
++			if _, err := e.parseEVMEventLogs(gjson.Parse(evmTestJSON([]any{v})), evmBlock{100, 100}, map[string]time.Time{"0x64": time.Unix(1700000000, 0)}, registeredEVMContracts(conf.Bsc)); err == nil {
++				t.Fatal("bad log accepted")
++			}
++		})
++	}
++	if _, err := e.parseEVMEventLogs(gjson.Parse(evmTestJSON([]any{evmTestTransfer(100)})), evmBlock{100, 100}, map[string]time.Time{}, registeredEVMContracts(conf.Bsc)); err == nil {
++		t.Fatal("log without block timestamp accepted")
++	}
++}
++
++func TestEVMOnlyRecordsSuccessAfterCompleteScanAndRetriesWithDelay(t *testing.T) {
++	if err := applog.Init(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	defer applog.Close()
++	mode := "good"
++	e := evm{Network: conf.Bsc, Client: &http.Client{Transport: evmTestTransport(func(r *http.Request) (*http.Response, error) {
++		body, _ := io.ReadAll(r.Body)
++		request := gjson.ParseBytes(body)
++		if request.IsArray() {
++			if mode == "bad_headers" {
++				return evmTestResponse(429, `{"error":"exhausted"}`), nil
++			}
++			items := []any{}
++			for _, q := range request.Array() {
++				items = append(items, evmTestBlock(q.Get("id").Int()))
++			}
++			return evmTestResponse(200, evmTestJSON(items)), nil
++		}
++		if mode == "bad_logs" {
++			return evmTestResponse(200, `{"jsonrpc":"2.0","id":1,"result":null}`), nil
++		}
++		return evmTestResponse(200, `{"jsonrpc":"2.0","id":1,"result":[]}`), nil
++	})}}
++	if err := e.scanEVMBlock(evmBlock{200, 200}); err != nil {
++		t.Fatal(err)
++	}
++	before := conf.GetStats()[conf.Bsc]
++	for _, bad := range []string{"bad_headers", "bad_logs"} {
++		mode = bad
++		if err := e.scanEVMBlock(evmBlock{201, 201}); err == nil {
++			t.Fatal("bad scan succeeded")
++		}
++		if !reflect.DeepEqual(before, conf.GetStats()[conf.Bsc]) {
++			t.Fatal("failure advanced success statistic")
++		}
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	e.blockScanQueue = chanx.NewUnboundedChan[evmBlock](ctx, 2)
++	start := time.Now()
++	e.getBlockByNumber(evmBlock{202, 202})
++	if time.Since(start) < evmRetryDelay {
++		t.Fatal("failed block retried without backoff")
++	}
++	select {
++	case got := <-e.blockScanQueue.Out:
++		if got != (evmBlock{202, 202}) {
++			t.Fatal(got)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("failed block not requeued")
++	}
++	mode = "good"
++	if err := e.scanEVMBlock(evmBlock{203, 203}); err != nil {
++		t.Fatal(err)
++	}
++	if conf.GetStats()[conf.Bsc].Block != "203" {
++		t.Fatal("complete scan did not advance success statistic")
++	}
++}
+--- /dev/null
++++ b/app/task/evm_lookback_test.go
+@@ -0,0 +1,100 @@
++package task
++
++import (
++	"context"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/glebarez/sqlite"
++	"github.com/smallnest/chanx"
++	"github.com/v03413/bepusdt/app/conf"
++	applog "github.com/v03413/bepusdt/app/log"
++	"github.com/v03413/bepusdt/app/model"
++	"gorm.io/gorm"
++)
++
++func TestEVMLookbackInvalidBoundaryRetriesWithoutConsumingOrder(t *testing.T) {
++	if err := applog.Init(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	defer applog.Close()
++	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "lookback.sqlite")), &gorm.Config{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := db.AutoMigrate(&model.Order{}, &model.Wallet{}, &model.Conf{}); err != nil {
++		t.Fatal(err)
++	}
++	previous := model.Db
++	model.Db = db
++	defer func() { model.Db = previous; raw, _ := db.DB(); raw.Close() }()
++	model.SetK(model.PaymentLookbackHour, "3")
++	now := time.Now()
++	created := model.Datetime(now.Add(-time.Minute))
++	order := model.Order{Id: model.Id{ID: 987654321}, OrderId: "isolated", TradeId: "isolated", TradeType: model.UsdtBep20,
++		Address: "0x0000000000000000000000000000000000000001", Amount: "1", Money: "1", Rate: "1", Status: model.OrderStatusWaiting,
++		ExpiredAt: now.Add(time.Hour), ConfirmedAt: &now, AutoTimeAt: model.AutoTimeAt{CreatedAt: &created, UpdatedAt: &created}}
++	if err := db.Create(&order).Error; err != nil {
++		t.Fatal(err)
++	}
++	lookbackDone.Delete(order.ID)
++	defer lookbackDone.Delete(order.ID)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	queue := chanx.NewUnboundedChan[evmBlock](ctx, 4)
++	calls := 0
++	start, end := int64(0), int64(0)
++	e := evm{Network: conf.Bsc, blockScanQueue: queue, LookbackInterval: time.Nanosecond,
++		LookbackBoundary: func(_, _ int64, network string) (int64, int64) {
++			calls++
++			if network != conf.Bsc {
++				t.Fatal(network)
++			}
++			return start, end
++		}}
++	for _, invalid := range []evmBlock{{0, 0}, {0, 100}, {101, 100}} {
++		start, end = invalid.From, invalid.To
++		e.lookbackBlocks(ctx)
++		if _, done := lookbackDone.Load(order.ID); done {
++			t.Fatal("invalid boundary permanently consumed order")
++		}
++		select {
++		case b := <-queue.Out:
++			t.Fatalf("invalid boundary queued: %+v", b)
++		default:
++		}
++	}
++	start, end = 100, 101
++	e.lookbackBlocks(ctx)
++	select {
++	case got := <-queue.Out:
++		if got != (evmBlock{100, 101}) {
++			t.Fatal(got)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("successful boundary retry was not queued")
++	}
++	if _, done := lookbackDone.Load(order.ID); !done {
++		t.Fatal("successful scheduling not marked")
++	}
++	e.lookbackBlocks(ctx)
++	if calls != 4 {
++		t.Fatalf("scheduled order was queried repeatedly: %d", calls)
++	}
++}
++
++func TestEVMInvalidQueuedRangeIsDroppedWithoutRPCOrRetry(t *testing.T) {
++	if err := applog.Init(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	defer applog.Close()
++	e := evm{}
++	for _, b := range []evmBlock{{0, 0}, {0, 10}, {20, 10}} {
++		// A nil client/queue would panic if the invalid item were queried or requeued.
++		e.getBlockByNumber(b)
++		if err := e.scanEVMBlock(b); err == nil {
++			t.Fatal("invalid range accepted")
++		}
++	}
++}

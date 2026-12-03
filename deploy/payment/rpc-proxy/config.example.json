@@ -1,0 +1,24 @@
+{
+  "listen": "127.0.0.1",
+  "port": 18081,
+  "max_concurrency": 12,
+  "max_body_bytes": 1048576,
+  "max_response_bytes": 16777216,
+  "max_batch": 50,
+  "timeout_seconds": 1.5,
+  "request_budget_seconds": 4.2,
+  "max_endpoint_attempts": 2,
+  "endpoint_cooldown_seconds": 5,
+  "max_cooldown_seconds": 300,
+  "all_failed_backoff_seconds": 1.5,
+  "chains": {
+    "bsc": {
+      "chain_id": 56,
+      "log_contracts": [],
+      "endpoints": [
+        {"name": "primary", "url": "https://replace-with-tested-primary.example/"},
+        {"name": "backup", "url": "https://replace-with-tested-independent-backup.example/"}
+      ]
+    }
+  }
+}

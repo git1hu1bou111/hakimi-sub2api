@@ -1,0 +1,28 @@
+[Unit]
+Description=Read-only payment RPC failover
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=bepusdt
+Group=bepusdt
+ExecStart=/usr/bin/python3 -B /opt/payment-rpc-failover/rpc_failover.py --config /etc/payment-rpc-failover/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=8
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LimitNOFILE=1024
+TasksMax=128
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

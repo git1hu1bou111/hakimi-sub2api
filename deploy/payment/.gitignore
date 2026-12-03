@@ -1,0 +1,17 @@
+# Production credentials, payment state, incident evidence and build outputs stay local.
+rpc-proxy/config*.json
+!rpc-proxy/config.example.json
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.out
+*.tar.gz
+__pycache__/
+build/
+dist/
+evidence/
+.rpc_failover.before-*
+bepusdt/bepusdt

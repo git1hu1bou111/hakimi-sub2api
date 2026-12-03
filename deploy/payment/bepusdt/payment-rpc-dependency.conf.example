@@ -1,0 +1,3 @@
+[Unit]
+Wants=payment-rpc-failover.service
+After=payment-rpc-failover.service

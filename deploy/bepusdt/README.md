@@ -1,7 +1,9 @@
 # Hakimi BEpusdt deployment
 
-This directory contains the non-secret deployment configuration for the
-Hakimi USDT-BEP20 payment gateway.
+This directory contains the existing service and Nginx templates for the
+Hakimi USDT-BEP20 payment gateway. The maintained gateway patch, RPC proxy,
+build instructions and deployment procedure are in
+[deploy/payment](../payment/README.md).
 
 ## Security boundary
 
@@ -16,10 +18,22 @@ Those values must remain in the production database or a secret manager.
 
 ## Install
 
-Run `install.sh` as root on the payment host. It installs the pinned BEpusdt
-release, verifies its SHA-256 checksum, creates a restricted service account,
-and binds the service to `127.0.0.1:18080`. It does not expose the service or
-change DNS.
+`install.sh` is retired and exits with status 2 without changing the host.
+Its former upstream 1.24.1 binary did not include the RPC and historical
+lookback fixes; running it on an existing gateway could replace the patched
+binary and overwrite service configuration. There is no legacy override.
+
+From the repository root, build the fixed gateway in a new directory:
+
+```sh
+sh deploy/payment/bepusdt/build.sh /tmp/bepusdt-payment-build
+```
+
+This only fetches the pinned source, applies the maintained patch, runs its
+tests and builds the binary. Follow the [deployment guide](../payment/README.md)
+to back up the existing installation, configure the RPC proxy, preserve private
+payment state and activate the tested binary. Keep the gateway bound to
+`127.0.0.1:18080` when using the Nginx template in this directory.
 
 After configuring the wallet and API token, verify locally:
 
