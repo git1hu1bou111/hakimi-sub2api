@@ -2,6 +2,7 @@ package admin
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -40,6 +41,25 @@ func (h *BalanceRegisterHandler) Candidates(c *gin.Context) {
 	items, err := h.Store.Candidates(c.Request.Context(), search)
 	if !response.ErrorFrom(c, err) {
 		response.Success(c, gin.H{"items": items})
+	}
+}
+
+func (h *BalanceRegisterHandler) UpdateSettings(c *gin.Context) {
+	var req struct {
+		Threshold json.Number `json:"threshold" binding:"required"`
+	}
+	const invalid = "Enter a daily spending threshold from $0.01 to $1,000,000,000 with at most two decimal places"
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, invalid)
+		return
+	}
+	err := h.Store.SetThreshold(c.Request.Context(), req.Threshold.String())
+	if errors.Is(err, balanceregister.ErrInvalidThreshold) {
+		response.BadRequest(c, invalid)
+		return
+	}
+	if !response.ErrorFrom(c, err) {
+		response.Success(c, gin.H{"threshold": req.Threshold})
 	}
 }
 

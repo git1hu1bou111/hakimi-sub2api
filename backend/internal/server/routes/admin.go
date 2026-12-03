@@ -151,6 +151,7 @@ func registerBalanceRegisterRoutes(admin *gin.RouterGroup, h *handler.Handlers) 
 	b := h.Admin.BalanceRegister
 	group.GET("", b.List)
 	group.GET("/candidates", b.Candidates)
+	group.PUT("/settings", b.UpdateSettings)
 	group.PUT("/:id", b.Register)
 	group.DELETE("/:id", b.Remove)
 	group.PUT("/:id/restore", b.Restore)

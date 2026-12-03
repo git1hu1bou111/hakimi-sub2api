@@ -5,7 +5,7 @@ import View from '../BalanceRegisterView.vue'
 import type { BalanceRegisterPage, BalanceRegisterRow } from '@/api/admin/balanceRegister'
 
 const { api, showError } = vi.hoisted(() => ({
-  api: { list: vi.fn(), candidates: vi.fn(), register: vi.fn(), remove: vi.fn(), undoRemove: vi.fn(), check: vi.fn() },
+  api: { list: vi.fn(), updateThreshold: vi.fn(), candidates: vi.fn(), register: vi.fn(), remove: vi.fn(), undoRemove: vi.fn(), check: vi.fn() },
   showError: vi.fn()
 }))
 vi.mock('@/api/admin/balanceRegister', () => ({ balanceRegister: api }))
@@ -13,7 +13,7 @@ vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError, showSuccess: v
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot/></main>' } }))
 vi.mock('vue-i18n', async importOriginal => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
-  useI18n: () => ({ t: (key: string) => key, locale: ref('zh') })
+  useI18n: () => ({ t: (key: string, vars?: { threshold?: string }) => vars?.threshold ? key + ' ' + vars.threshold : key, locale: ref('zh') })
 }))
 
 const now = '2026-12-04T00:15:20+08:00'
@@ -23,6 +23,7 @@ const row: BalanceRegisterRow = {
   last_used_at: now, checked_at: null, checked_today: false
 }
 let users: BalanceRegisterRow[] = []
+let threshold: number | undefined
 const mountView = () => mount(View, { global: { stubs: { UserManagementTabs: true, Pagination: true, Icon: true } } })
 
 describe('admin balance register', () => {
@@ -31,12 +32,62 @@ describe('admin balance register', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     vi.setSystemTime(new Date(now))
     users = [{ ...row }]
+    threshold = undefined
     api.list.mockImplementation(async () => ({
       items: users, page: 1, page_size: 20, total: users.length, summary: { all: users.length, low: 0, checked: 0 },
-      dates: ['2026-12-02', '2026-12-03', '2026-12-04'], as_of: now, syncing: false
+      threshold, dates: ['2026-12-02', '2026-12-03', '2026-12-04'], as_of: now, syncing: false
     } satisfies BalanceRegisterPage))
   })
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
+
+  it('shows the persisted threshold in both the rule and picker, permits cancellation and validates USD cents', async () => {
+    threshold = 450.25
+    const view = mountView()
+    await flushPromises()
+    expect(view.get('header').text()).toContain('$450.25')
+    await view.get('[aria-controls="balance-picker"]').trigger('click')
+    expect(view.get('#balance-picker').text()).toContain('$450.25')
+    await view.get('[aria-controls="balance-threshold-form"]').trigger('click')
+    const field = view.get<HTMLInputElement>('#balance-threshold')
+    expect(field.element.value).toBe('450.25')
+    for (const invalid of ['', '0', '-3', '0.001', '301.125', '1e3', '1000000000.01']) {
+      await field.setValue(invalid)
+      await view.get('#balance-threshold-form').trigger('submit')
+      expect(view.get('#balance-threshold-error').isVisible()).toBe(true)
+    }
+    await field.setValue('12.50')
+    await view.get('#balance-threshold-form button[type="button"]').trigger('click')
+    expect(api.updateThreshold).not.toHaveBeenCalled()
+    expect(view.get('header').text()).toContain('$450.25')
+    expect(view.find('#balance-threshold-form').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('falls back to $300, keeps a failed edit for retry, then immediately reloads the saved threshold', async () => {
+    const view = mountView()
+    await flushPromises()
+    expect(view.get('header').text()).toContain('$300.00')
+    await view.get('[aria-controls="balance-threshold-form"]').trigger('click')
+    await view.get('#balance-threshold').setValue('0.01')
+    api.updateThreshold.mockRejectedValueOnce(new Error('temporarily unavailable'))
+    await view.get('#balance-threshold-form').trigger('submit')
+    await flushPromises()
+    expect(view.get('#balance-threshold-error').text()).toBe('temporarily unavailable')
+    expect(view.get('header').text()).toContain('$300.00')
+    api.updateThreshold.mockImplementation(async (value: number) => { threshold = value })
+    await view.get('#balance-threshold-form').trigger('submit')
+    await flushPromises()
+    expect(api.updateThreshold).toHaveBeenLastCalledWith(0.01)
+    expect(api.list).toHaveBeenCalledTimes(2)
+    expect(view.get('header').text()).toContain('$0.01')
+    expect(view.find('#balance-threshold-form').exists()).toBe(false)
+    await view.get('[aria-controls="balance-threshold-form"]').trigger('click')
+    await view.get('#balance-threshold').setValue('1000000000')
+    await view.get('#balance-threshold-form').trigger('submit')
+    await flushPromises()
+    expect(api.updateThreshold).toHaveBeenLastCalledWith(1000000000)
+    view.unmount()
+  })
 
   it('shows one currency amount and prefers the server total, including zero, over legacy daily data', async () => {
     users = [

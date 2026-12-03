@@ -25,6 +25,7 @@ export interface BalanceRegisterPage {
   total: number
   page: number
   page_size: number
+  threshold?: number
   summary: Record<RegisterFilter, number>
   dates: string[]
   syncing: boolean
@@ -43,6 +44,9 @@ const base = '/admin/balance-register'
 export const balanceRegister = {
   async list(params: { page: number; page_size: number; search: string; filter: RegisterFilter }, signal?: AbortSignal) {
     return (await apiClient.get<BalanceRegisterPage>(base, { params, signal })).data
+  },
+  async updateThreshold(threshold: number) {
+    await apiClient.put(base + '/settings', { threshold })
   },
   async candidates(search: string, signal?: AbortSignal) {
     return (await apiClient.get<{ items: BalanceRegisterCandidate[] }>(base + '/candidates', { params: { search }, signal })).data.items

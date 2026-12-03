@@ -35,21 +35,22 @@ type Summary struct {
 	Checked int `json:"checked"`
 }
 type List struct {
-	Items    []Row      `json:"items"`
-	Total    int        `json:"total"`
-	Page     int        `json:"page"`
-	PageSize int        `json:"page_size"`
-	Summary  Summary    `json:"summary"`
-	Dates    []string   `json:"dates"`
-	AsOf     *time.Time `json:"as_of"`
-	Syncing  bool       `json:"syncing"`
+	Items     []Row       `json:"items"`
+	Total     int         `json:"total"`
+	Page      int         `json:"page"`
+	PageSize  int         `json:"page_size"`
+	Summary   Summary     `json:"summary"`
+	Dates     []string    `json:"dates"`
+	AsOf      *time.Time  `json:"as_of"`
+	Syncing   bool        `json:"syncing"`
+	Threshold json.Number `json:"threshold"`
 }
 
 const listSQL = `
 WITH clock AS (
  -- A rolling upgrade can leave the old five-minute worker running briefly.
  -- Only publish complete half-hour snapshots, even while that worker advances the shared cursor.
- SELECT date_bin('30 minutes',through_at,timestamptz '2000-01-01 00:00Z') AS cutoff FROM admin_balance_register_cursor WHERE singleton
+ SELECT date_bin('30 minutes',through_at,timestamptz '2000-01-01 00:00Z') AS cutoff,threshold FROM admin_balance_register_cursor WHERE singleton
 ), m AS (
  SELECT s.user_id, sum(spend) AS spend3d,
    coalesce(sum(spend) FILTER(WHERE bucket<$2),0) AS day0,
@@ -71,7 +72,7 @@ WITH clock AS (
 ), paged AS (
  SELECT * FROM filtered ORDER BY hours_remaining NULLS LAST,user_id LIMIT $7 OFFSET $8
 )
-SELECT (SELECT cutoff FROM clock), (SELECT count(*) FROM rows),(SELECT count(*) FROM rows WHERE hours_remaining<=24),
+SELECT (SELECT cutoff FROM clock),(SELECT threshold::text FROM clock), (SELECT count(*) FROM rows),(SELECT count(*) FROM rows WHERE hours_remaining<=24),
  (SELECT count(*) FROM rows WHERE checked_today),(SELECT count(*) FROM filtered),
  coalesce((SELECT json_agg(p ORDER BY hours_remaining NULLS LAST,user_id) FROM (
   SELECT paged.*,(SELECT created_at FROM usage_logs l WHERE l.user_id=paged.user_id ORDER BY created_at DESC LIMIT 1) AS last_used_at
@@ -83,7 +84,7 @@ func (s *Store) List(ctx context.Context, now time.Time, filter, search string, 
 	d1 := today.AddDate(0, 0, -1)
 	out := List{Page: page, PageSize: size, Dates: []string{d0.Format(time.DateOnly), d1.Format(time.DateOnly), today.Format(time.DateOnly)}}
 	var raw []byte
-	if err := s.db.QueryRowContext(ctx, listSQL, d0, d1, today, today.AddDate(0, 0, 1), filter, strings.TrimSpace(search), size, (int64(page)-1)*int64(size)).Scan(&out.AsOf, &out.Summary.All, &out.Summary.Low, &out.Summary.Checked, &out.Total, &raw); err != nil {
+	if err := s.db.QueryRowContext(ctx, listSQL, d0, d1, today, today.AddDate(0, 0, 1), filter, strings.TrimSpace(search), size, (int64(page)-1)*int64(size)).Scan(&out.AsOf, &out.Threshold, &out.Summary.All, &out.Summary.Low, &out.Summary.Checked, &out.Total, &raw); err != nil {
 		return out, err
 	}
 	if err := json.Unmarshal(raw, &out.Items); err != nil {

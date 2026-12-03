@@ -67,6 +67,7 @@ func TestBalanceRegisterAdminAccess(t *testing.T) {
 	for _, endpoint := range []struct{ method, path string }{
 		{http.MethodGet, "?filter=invalid"},
 		{http.MethodGet, "/candidates?search=" + strings.Repeat("x", 101)},
+		{http.MethodPut, "/settings"},
 		{http.MethodPut, "/0"}, {http.MethodDelete, "/0"},
 		{http.MethodPut, "/0/check"}, {http.MethodPut, "/0/restore"},
 	} {
@@ -85,6 +86,9 @@ func TestBalanceRegisterAdminAccess(t *testing.T) {
 			require.Equal(t, actor.status, response.Code, "%s %s", endpoint.method, endpoint.path)
 			if actor.status == http.StatusBadRequest {
 				require.Contains(t, response.Header().Get("Cache-Control"), "no-store")
+				if endpoint.path == "/settings" {
+					require.Contains(t, response.Body.String(), "daily spending threshold")
+				}
 			}
 		}
 		for _, key := range []string{globalAdminKey, delegatedKey} {

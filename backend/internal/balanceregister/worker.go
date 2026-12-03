@@ -142,16 +142,7 @@ func (s *Store) rebuild(ctx context.Context, tx *sql.Tx, from, until time.Time) 
 		GROUP BY 1,2`, from, until); err != nil {
 		return err
 	}
-	// Only the Beijing calendar days touched by this slice can newly cross the threshold.
-	// ON CONFLICT DO NOTHING also preserves manual entries and removal tombstones.
-	_, err := tx.ExecContext(ctx, `WITH hits AS (
-		SELECT user_id, (bucket AT TIME ZONE 'Asia/Shanghai')::date AS day, sum(spend) AS amount
-		FROM admin_balance_spend_5m WHERE bucket >= $1 AND bucket < $2
-		GROUP BY 1,2 HAVING sum(spend)>=300
-	) INSERT INTO admin_balance_register(user_id,source,qualified_day,qualified_spend)
-	SELECT DISTINCT ON (h.user_id) h.user_id,'auto',h.day,h.amount
-	FROM hits h JOIN users u ON u.id=h.user_id
-	WHERE u.deleted_at IS NULL AND u.role='user'
-	ORDER BY h.user_id,h.day ON CONFLICT(user_id) DO NOTHING`, midnight(from), midnight(until.Add(-time.Nanosecond)).AddDate(0, 0, 1))
-	return err
+	// Admission runs in the same transaction when Refresh advances the cursor,
+	// including for older worker binaries during a rolling upgrade.
+	return nil
 }

@@ -3,6 +3,7 @@ package balanceregister
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func TestBeijingWalletDay(t *testing.T) {
 }
 
 // Configure BALANCE_REGISTER_TEST_DSN to run against PostgreSQL. All objects
-// are private to one session's pg_temp schema, including the actual migration.
+// live in a dedicated scratch schema, which is dropped on test exit.
 func TestBalanceRegisterPostgres(t *testing.T) {
 	dsn := os.Getenv("BALANCE_REGISTER_TEST_DSN")
 	if dsn == "" {
@@ -37,14 +38,29 @@ func TestBalanceRegisterPostgres(t *testing.T) {
 		_, err := db.ExecContext(ctx, query, args...)
 		require.NoError(t, err)
 	}
-	exec(`CREATE TEMP TABLE users(id bigint primary key,username text,email text,balance numeric,role text,deleted_at timestamptz);
-	  CREATE TEMP TABLE usage_logs(user_id bigint,created_at timestamptz,billing_type smallint,actual_cost numeric);
-	  SET search_path = pg_temp;`)
+	// PostgreSQL does not resolve unqualified function names in pg_temp. Give both
+	// migration routines and their tables the same private test search path.
+	schema := fmt.Sprintf("balance_register_test_%d", time.Now().UnixNano())
+	exec("CREATE SCHEMA " + schema)
+	defer func() {
+		_, dropErr := db.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, dropErr)
+	}()
+	exec("SET search_path TO " + schema)
+	exec(`CREATE TABLE users(id bigint primary key,username text,email text,balance numeric,role text,deleted_at timestamptz);
+	  CREATE TABLE usage_logs(user_id bigint,created_at timestamptz,billing_type smallint,actual_cost numeric);`)
 	migration, err := migrations.FS.ReadFile("254_admin_balance_register.sql")
 	require.NoError(t, err)
 	exec(string(migration))
 	exec(`INSERT INTO users SELECT id,'user-'||id,id||'@example.invalid',CASE WHEN id=1 THEN 50 ELSE 100 END,
 	  CASE WHEN id=7 THEN 'admin' ELSE 'user' END,CASE WHEN id=8 THEN now() END FROM generate_series(1,8) AS id`)
+	exec("INSERT INTO admin_balance_register(user_id,source,qualified_day,qualified_spend) VALUES(8,'auto','2026-12-01',350)")
+	thresholdMigration, err := migrations.FS.ReadFile("255_admin_balance_register_threshold.sql")
+	require.NoError(t, err)
+	exec(string(thresholdMigration))
+	var historicThreshold string
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT qualified_threshold::text FROM admin_balance_register WHERE user_id=8").Scan(&historicThreshold))
+	require.Equal(t, "300", historicThreshold)
 	s := New(db)
 	now := time.Date(2026, 12, 4, 11, 12, 0, 0, beijing)
 	today := midnight(now)
@@ -87,6 +103,7 @@ func TestBalanceRegisterPostgres(t *testing.T) {
 	}
 	all := list(now, "all", "")
 	require.False(t, all.Syncing)
+	require.Equal(t, "300", all.Threshold.String())
 	require.True(t, all.AsOf.Equal(now.Truncate(30*time.Minute)))
 	require.Equal(t, 0, list(now, "all", "6").Total)
 	require.Equal(t, []string{"2026-12-02", "2026-12-03", "2026-12-04"}, all.Dates)
@@ -205,4 +222,61 @@ func TestBalanceRegisterPostgres(t *testing.T) {
 	old := list(later, "all", "3").Items[0]
 	require.Equal(t, []float64{0, 0, 0}, old.DailySpend)
 	require.Nil(t, old.HoursRemaining)
+	t.Run("configurable admission threshold", func(t *testing.T) {
+		// Include a split-day total over the floor, a previously excluded user, and an expired day.
+		exec(`INSERT INTO users SELECT id,'candidate-'||id,id||'@example.invalid',100,'user',NULL
+			FROM generate_series(9,16) AS id`)
+		slot := later.Truncate(refreshInterval)
+		day := midnight(later)
+		exec(`INSERT INTO admin_balance_spend_5m(bucket,user_id,spend) VALUES
+			($1::timestamptz,9,125.34),($1::timestamptz+interval '5 minutes',9,74.67),
+			($1,10,125),($2,10,125),($1,11,240),($3,12,290),($1,14,199.99)`,
+			day, day.AddDate(0, 0, -1), day.AddDate(0, 0, -2).Add(-bucketWidth))
+		require.NoError(t, s.Register(ctx, 11, 99))
+		_, e := s.Remove(ctx, 11, 99)
+		require.NoError(t, e)
+		for _, v := range []string{"0", "-1", "1e3", "0.001", "1000000000.01", "NaN", "  "} {
+			require.ErrorIs(t, s.SetThreshold(ctx, v), ErrInvalidThreshold)
+		}
+		require.NoError(t, s.setThreshold(ctx, "200.01", later))
+		active := list(later, "all", "candidate-9")
+		require.Equal(t, 1, active.Total)
+		require.Equal(t, "auto", active.Items[0].Source)
+		require.Equal(t, "200.01", active.Threshold.String())
+		require.Equal(t, 200.01, *active.Items[0].QualifiedSpend)
+		for _, customer := range []string{"candidate-10", "candidate-11", "candidate-12", "candidate-14"} {
+			require.Zero(t, list(later, "all", customer).Total, customer)
+		}
+		require.NoError(t, s.setThreshold(ctx, "500.00", later))
+		require.Equal(t, 1, list(later, "all", "candidate-9").Total)
+		// A still-running v1 worker can propose a $300 candidate at the old floor.
+		// The database guard skips it and preserves the saved threshold of historical admissions.
+		exec("INSERT INTO admin_balance_register(user_id,source,qualified_day,qualified_spend) VALUES(13,'auto',$1,400)", day)
+		require.Zero(t, list(later, "all", "candidate-13").Total)
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT qualified_threshold::text FROM admin_balance_register WHERE user_id=9").Scan(&historicThreshold))
+		require.Equal(t, "200.01", historicThreshold)
+		exec(string(thresholdMigration)) // safe even with already admitted sub-$300 accounts
+		// A lower threshold immediately checks published buckets, excluding a legacy worker's partial half-hour.
+		exec("INSERT INTO admin_balance_spend_5m VALUES($1,16,160)", slot)
+		exec("UPDATE admin_balance_register_cursor SET through_at=$1 WHERE singleton", slot.Add(bucketWidth))
+		require.NoError(t, s.setThreshold(ctx, "150", later))
+		require.Zero(t, list(later, "all", "candidate-16").Total)
+		// Old workers leave qualifying sub-$300 balances in the buckets but skip their own INSERT.
+		// Cursor publication in that same transaction must also apply the current threshold.
+		exec("INSERT INTO admin_balance_spend_5m VALUES($1,15,150)", slot)
+		exec("UPDATE admin_balance_register_cursor SET through_at=$1 WHERE singleton", slot.Add(2*bucketWidth))
+		require.Equal(t, 1, list(later, "all", "candidate-15").Total)
+		require.Zero(t, list(later, "all", "candidate-11").Total)
+		require.Equal(t, "150", list(later, "all", "").Threshold.String())
+	})
+
+}
+
+func TestThresholdRangeAndPrecision(t *testing.T) {
+	for _, v := range []string{"0.01", "1", "300.0", "249.99", "1000000000.00"} {
+		require.True(t, validThreshold(v), v)
+	}
+	for _, v := range []string{"0", "0.00", "-1", "+1", "1000000000.01", "2.010", "NaN", "", "1e2", "12;"} {
+		require.False(t, validThreshold(v), v)
+	}
 }

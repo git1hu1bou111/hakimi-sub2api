@@ -5,12 +5,30 @@
       <header class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-2xl font-semibold tracking-tight">{{ label('title') }}</h2>
-          <p class="mt-1 text-sm text-gray-500 dark:text-dark-300">{{ label('rule') }}</p>
+          <div v-if="data" class="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <p class="text-sm text-gray-500 dark:text-dark-300">{{ label('rule', { threshold: money(threshold) }) }}</p>
+            <button type="button" class="text-action" aria-controls="balance-threshold-form" :aria-expanded="editingThreshold"
+              :disabled="saving" @click="editThreshold">{{ label('editThreshold') }}</button>
+          </div>
         </div>
         <button class="btn btn-primary" :aria-expanded="pickerOpen" aria-controls="balance-picker" @click="togglePicker">
           <Icon name="userPlus" size="md" />{{ label('registerUser') }}
         </button>
       </header>
+
+      <form v-if="editingThreshold" id="balance-threshold-form" class="card space-y-2 p-4" novalidate
+        @submit.prevent="saveThreshold" @keydown.esc="cancelThreshold">
+        <label for="balance-threshold" class="block text-sm font-semibold">{{ label('thresholdLabel') }}</label>
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="balance-threshold" ref="thresholdInput" v-model.trim="draftThreshold" type="text" inputmode="decimal"
+            autocomplete="off" maxlength="24" class="input w-full sm:w-48" :disabled="saving" :aria-invalid="!!thresholdError"
+            :aria-describedby="thresholdError ? 'balance-threshold-error' : 'balance-threshold-hint'" @input="thresholdError = ''" />
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="saving">{{ label(updatingThreshold ? 'thresholdSaving' : 'thresholdSave') }}</button>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="saving" @click="cancelThreshold">{{ label('thresholdCancel') }}</button>
+        </div>
+        <p id="balance-threshold-hint" class="muted">{{ label('thresholdHint') }}</p>
+        <p v-if="thresholdError" id="balance-threshold-error" class="load-error" role="alert">{{ thresholdError }}</p>
+      </form>
 
       <section v-if="pickerOpen" id="balance-picker" class="card space-y-3 p-4" :aria-label="label('registerExisting')">
         <div class="flex items-center justify-between gap-2">
@@ -19,7 +37,7 @@
         </div>
         <input ref="pickerInput" v-model.trim="candidateQuery" class="input" type="search" maxlength="100"
           :placeholder="label('search')" :aria-label="label('search')" @keydown.esc="togglePicker" />
-        <p v-if="!candidateQuery" class="muted">{{ label('pickerHint') }}</p>
+        <p v-if="!candidateQuery" class="muted">{{ label('pickerHint', { threshold: money(threshold) }) }}</p>
         <p v-if="pickerBusy" class="muted" role="status">{{ t('common.loading') }}</p>
         <div v-else-if="pickerError" class="load-error" role="alert">
           {{ label('failed') }} <button class="btn btn-secondary btn-sm" @click="loadCandidates">{{ label('retry') }}</button>
@@ -176,6 +194,12 @@ const selected = ref<number | null>(null)
 const showRules = ref(false)
 const removed = ref<{ userId: number; name: string; removedAt: string } | null>(null)
 const saving = ref(false)
+const threshold = ref(300)
+const editingThreshold = ref(false)
+const updatingThreshold = ref(false)
+const draftThreshold = ref('')
+const thresholdError = ref('')
+const thresholdInput = ref<HTMLInputElement>()
 const pickerOpen = ref(false)
 const pickerInput = ref<HTMLInputElement>()
 const candidateQuery = ref('')
@@ -219,6 +243,7 @@ async function load(quiet = false) {
       return
     }
     data.value = result
+    if (result.threshold !== undefined) threshold.value = result.threshold
     if (!result.items.some(row => row.user_id === selected.value)) selected.value = null
   } catch {
     if (!request.signal.aborted && (!quiet || !data.value)) loadError.value = true
@@ -282,7 +307,7 @@ watch([candidateQuery, pickerOpen], ([query, open]) => {
   if (open) candidateTimer = setTimeout(loadCandidates, query ? 240 : 0)
 }, { flush: 'sync' })
 
-async function mutate(write: () => Promise<void>) {
+async function mutate(write: () => Promise<void>, onError?: (message: string) => void) {
   if (saving.value) return
   saving.value = true
   try {
@@ -290,12 +315,48 @@ async function mutate(write: () => Promise<void>) {
     if (!disposed) await load()
   } catch (error) {
     if (!disposed) {
-      const message = (error as { message?: string })?.message
-      app.showError(message || label('failedAction'))
+      const message = (error as { message?: string })?.message || label('failedAction')
+      if (onError) onError(message)
+      else app.showError(message)
     }
   } finally {
     saving.value = false
     scheduleRefresh()
+  }
+}
+function editThreshold() {
+  if (!editingThreshold.value) {
+    draftThreshold.value = String(threshold.value)
+    thresholdError.value = ''
+    editingThreshold.value = true
+  }
+  nextTick(() => thresholdInput.value?.focus())
+}
+function cancelThreshold() {
+  if (saving.value) return
+  editingThreshold.value = false
+  thresholdError.value = ''
+}
+async function saveThreshold() {
+  if (saving.value) return
+  const raw = draftThreshold.value
+  const amount = Number(raw)
+  if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) || amount < 0.01 || amount > 1_000_000_000) {
+    thresholdError.value = label('thresholdInvalid')
+    thresholdInput.value?.focus()
+    return
+  }
+  thresholdError.value = ''
+  updatingThreshold.value = true
+  try {
+    await mutate(async () => {
+      await balanceRegister.updateThreshold(amount)
+      threshold.value = amount
+      editingThreshold.value = false
+      app.showSuccess(label('thresholdSaved', { threshold: money(amount) }))
+    }, message => { thresholdError.value = message })
+  } finally {
+    updatingThreshold.value = false
   }
 }
 function registerUser(user: BalanceRegisterCandidate) {
