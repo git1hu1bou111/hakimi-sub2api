@@ -41,7 +41,7 @@ func TestAnthropicUsagePresence(t *testing.T) {
 	}
 }
 
-func TestAnthropicOrdinaryStreamMissingUsageIsFailureBeforeTerminal(t *testing.T) {
+func TestAnthropicOrdinaryStreamMissingUsagePreservesOfficialSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, terminal := range []string{
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
@@ -56,26 +56,15 @@ func TestAnthropicOrdinaryStreamMissingUsageIsFailureBeforeTerminal(t *testing.T
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"X-Oneapi-Request-Id": {"metering-test-id"}}, Body: io.NopCloser(strings.NewReader(body))}
 			svc := newMinimalGatewayService()
 			result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1080, Platform: PlatformAnthropic}, time.Now(), "claude-opus-5-5", "claude-opus-5-5", false)
-			var missing *anthropicUsageMissingError
-			require.ErrorAs(t, err, &missing)
-			var failover *UpstreamFailoverError
-			require.False(t, errors.As(err, &failover))
+			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.False(t, result.usage.hasReportedUsage())
-			require.Nil(t, partialStreamUsageResult(c, resp, result, "claude-opus-5-5", "claude-opus-5-5", time.Now(), err))
-			require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
-			require.NotContains(t, rec.Body.String(), terminal)
-			streamError, ok := GetOpsStreamError(c)
-			require.True(t, ok)
-			require.Equal(t, anthropicUsageMissingCode, streamError.Code)
-			require.Equal(t, http.StatusOK, streamError.UpstreamStatus)
-			attempts, ok := c.Get(OpsUpstreamErrorsKey)
-			require.True(t, ok)
-			attempt := attempts.([]*OpsUpstreamErrorEvent)[0]
-			require.Equal(t, "usage_missing", attempt.Kind)
-			require.Equal(t, "metering-test-id", attempt.UpstreamRequestID)
-			require.Equal(t, "", attempt.UpstreamResponseBody)
-			require.True(t, IsResponseCommitted(c))
+			require.Zero(t, result.usage.InputTokens)
+			require.Zero(t, result.usage.OutputTokens)
+			require.Contains(t, rec.Body.String(), terminal)
+			require.NotContains(t, rec.Body.String(), "upstream_usage_missing")
+			_, hasError := GetOpsStreamError(c)
+			require.False(t, hasError)
 		})
 	}
 }
@@ -144,7 +133,7 @@ func TestAnthropicOrdinaryStreamPreservesReportedUsage(t *testing.T) {
 			require.True(t, result.usage.hasReportedUsage())
 			require.Equal(t, tc.input, result.usage.InputTokens)
 			require.Equal(t, tc.out, result.usage.OutputTokens)
-			require.NotContains(t, rec.Body.String(), anthropicUsageMissingCode)
+			require.NotContains(t, rec.Body.String(), "upstream_usage_missing")
 			if strings.Contains(tc.body, "event: message_stop") {
 				require.Contains(t, rec.Body.String(), "event: message_stop")
 			} else {
@@ -200,19 +189,8 @@ func TestAnthropicOrdinaryNonStreamUsageValidation(t *testing.T) {
 				require.True(t, streamError.NonStream)
 				return
 			}
-			if tc.missing {
-				var missing *anthropicUsageMissingError
-				require.ErrorAs(t, err, &missing)
-				require.Nil(t, usage)
-				require.Equal(t, http.StatusBadGateway, rec.Code)
-				require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
-				streamError, ok := GetOpsStreamError(c)
-				require.True(t, ok)
-				require.True(t, streamError.NonStream)
-				return
-			}
 			require.NoError(t, err)
-			require.True(t, usage.hasReportedUsage())
+			require.Equal(t, !tc.missing, usage.hasReportedUsage())
 			require.Equal(t, tc.input, usage.InputTokens)
 			require.Equal(t, tc.output, usage.OutputTokens)
 			require.Equal(t, http.StatusOK, rec.Code)

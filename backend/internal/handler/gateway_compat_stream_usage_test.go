@@ -239,3 +239,36 @@ func TestGatewayCompatibilityHandlers_UpstreamErrorAfterOutputSettlesMeteredUsag
 		})
 	}
 }
+
+// A completed answer without metering follows the upstream default: keep the
+// answer and zero counters, without a generated error or a replay for usage.
+func TestGatewayCompatibilityHandlers_MissingUsagePreservesOfficialCompletion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, endpoint := range []string{"chat/completions", "responses"} {
+		for _, value := range []string{"", `,"usage":null`} {
+			t.Run(endpoint+"/"+value, func(t *testing.T) {
+				body := strings.ReplaceAll(compatStreamUsagePartialStream+compatStreamUsageCompletion, `,"usage":{"input_tokens":12,"output_tokens":1}`, value)
+				body = strings.ReplaceAll(body, `,"usage":{"output_tokens":7}`, value)
+				run := runCompatStreamUsageHandler(t, endpoint, body, true)
+				success, failure := compatStreamUsageMarkers(endpoint)
+				require.Equal(t, http.StatusOK, run.rec.Code)
+				require.Equal(t, 1, run.upstream.calls)
+				require.Contains(t, run.rec.Body.String(), "partial")
+				require.Equal(t, 1, strings.Count(run.rec.Body.String(), success))
+				require.NotContains(t, run.rec.Body.String(), failure)
+				require.NotContains(t, run.rec.Body.String(), "upstream_usage_missing")
+				run.billingRepo.mu.Lock()
+				defer run.billingRepo.mu.Unlock()
+				require.Len(t, run.billingRepo.commands, 1)
+				require.Zero(t, run.billingRepo.commands[0].InputTokens)
+				require.Zero(t, run.billingRepo.commands[0].OutputTokens)
+				require.Len(t, run.usageRepo.created, 1)
+				usage := <-run.usageRepo.created
+				require.Zero(t, usage.InputTokens)
+				require.Zero(t, usage.OutputTokens)
+				require.Zero(t, usage.TotalCost)
+				require.Zero(t, usage.ActualCost)
+			})
+		}
+	}
+}

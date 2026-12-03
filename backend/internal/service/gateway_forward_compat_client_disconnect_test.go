@@ -349,7 +349,7 @@ func TestAnthropicCompatStreaming_EOFWithoutTerminalEventFails(t *testing.T) {
 	}
 }
 
-func TestAnthropicCompatStreaming_EOFBeforeMessageStartRejectsMissingUsage(t *testing.T) {
+func TestAnthropicCompatStreaming_EOFBeforeMessageStartPreservesOfficialResult(t *testing.T) {
 	for name, handle := range compatStreamHandlers() {
 		t.Run(name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
@@ -358,11 +358,10 @@ func TestAnthropicCompatStreaming_EOFBeforeMessageStartRejectsMissingUsage(t *te
 
 			result, err := handle(&GatewayService{}, &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))}, c)
 
-			var missing *anthropicUsageMissingError
-			require.ErrorAs(t, err, &missing)
-			require.Nil(t, result, "an unmetered empty stream must not create a successful zero bill")
-			require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
-			require.NotContains(t, rec.Body.String(), compatStreamTerminalMarkers[name])
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.Usage.hasReportedUsage())
+			require.NotContains(t, rec.Body.String(), "upstream_usage_missing")
 		})
 	}
 }

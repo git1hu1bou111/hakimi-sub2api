@@ -380,9 +380,6 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 		return nil, err
 	}
-	if !usage.hasReportedUsage() {
-		return nil, s.missingCCAnthropicUsage(c, resp, account, false)
-	}
 
 	// Update usage from accumulated delta
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
@@ -560,9 +557,6 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		parseSSEUsagePassthrough(payload, &usage)
 		if strings.TrimSpace(payload) == "[DONE]" {
 			stream.sawTerminal = true
-			if !usage.hasReportedUsage() {
-				return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
-			}
 			continue
 		}
 
@@ -586,9 +580,6 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			stream.observe(&event, string(payload))
 			if stream.upstreamErrType != "" {
 				break
-			}
-			if event.Type == "message_stop" && !usage.hasReportedUsage() {
-				return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
 			}
 			processAnthropicEvent(&event)
 		}
@@ -620,9 +611,6 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)
 		})
-	}
-	if !usage.hasReportedUsage() {
-		return nil, s.missingCCAnthropicUsage(c, resp, account, true, stream.clientDisconnected)
 	}
 	if stream.clientDisconnected {
 		return resultWithUsage(), nil
@@ -716,29 +704,4 @@ func decodeCCAnthropicEvent(eventName, payload string) (apicompat.AnthropicStrea
 		event.Type = eventName
 	}
 	return event, err
-}
-
-func (s *GatewayService) missingCCAnthropicUsage(c *gin.Context, resp *http.Response, account *Account, stream bool, disconnected ...bool) error {
-	// Record the common metering error without writing Anthropic wire format
-	// into this OpenAI-compatible endpoint.
-	MarkResponseCommitted(c)
-	meteringResponse := *resp
-	meteringResponse.Header = resp.Header.Clone()
-	if !stream {
-		meteringResponse.Header.Set("Content-Type", "application/json")
-	}
-	err := s.missingAnthropicUsage(c, &meteringResponse, account)
-	if len(disconnected) > 0 && disconnected[0] {
-		return err
-	}
-	if stream {
-		payload, _ := json.Marshal(gin.H{"error": gin.H{
-			"type": "upstream_error", "code": anthropicUsageMissingCode, "message": anthropicUsageMissingMessage,
-		}})
-		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
-		c.Writer.Flush()
-	} else {
-		writeGatewayCCError(c, http.StatusBadGateway, "upstream_error", anthropicUsageMissingMessage)
-	}
-	return err
 }

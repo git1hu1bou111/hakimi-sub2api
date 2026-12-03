@@ -522,9 +522,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}
 	}
 	finish := func() (*streamingResult, error) {
-		if !usage.hasReportedUsage() {
-			return result(), s.missingAnthropicUsage(c, resp, account)
-		}
 		return result(), nil
 	}
 	processEvent := func(boundary bool) error {
@@ -561,9 +558,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 		terminal := anthropicStreamEventIsTerminal(eventName, trimmed)
 		upstreamError := eventName == "error" || anthropicResponseIsError(gjson.Parse(trimmed))
-		if terminal && !upstreamError && !usage.hasReportedUsage() {
-			return s.missingAnthropicUsage(c, resp, account)
-		}
 		if !clientDisconnected {
 			for _, line := range pendingLines {
 				if lineData, ok := extractAnthropicSSEDataLine(line); ok && clientModel != "" && gjson.Get(lineData, "type").String() == "message_start" && gjson.Get(lineData, "message.model").Exists() {
@@ -899,9 +893,6 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		c.Data(resp.StatusCode, "application/json", body)
 		MarkResponseCommitted(c)
 		return usage, recordAnthropicInBandError(c, resp, account, true)
-	}
-	if !usage.hasReportedUsage() {
-		return nil, s.missingAnthropicUsage(c, resp, account)
 	}
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)

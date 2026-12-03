@@ -66,21 +66,13 @@ func TestAnthropicCCUsageValidation(t *testing.T) {
 				} else {
 					result, err = svc.handleCCBufferedFromAnthropic(resp, c, "claude-opus-5-5", "claude-opus-5-5", nil, time.Now(), account)
 				}
-				if tc.missing || tc.failed {
+				if tc.failed {
 					require.Error(t, err)
 					var failover *UpstreamFailoverError
 					require.False(t, errors.As(err, &failover))
 					var sseRetry *sseStreamErrorEventError
 					require.False(t, errors.As(err, &sseRetry))
 					require.NotContains(t, rec.Body.String(), "data: [DONE]")
-					if tc.missing {
-						var missing *anthropicUsageMissingError
-						require.ErrorAs(t, err, &missing)
-						op, ok := GetOpsStreamError(c)
-						require.True(t, ok)
-						require.Equal(t, anthropicUsageMissingCode, op.Code)
-						require.Equal(t, !streaming, op.NonStream)
-					}
 					if tc.input == 0 && tc.output == 0 {
 						require.Nil(t, result, "unmetered failure must not create a zero bill")
 						return
@@ -92,7 +84,7 @@ func TestAnthropicCCUsageValidation(t *testing.T) {
 				require.Equal(t, tc.input, result.Usage.InputTokens)
 				require.Equal(t, tc.output, result.Usage.OutputTokens)
 				require.Equal(t, streaming, result.Stream)
-				require.True(t, result.Usage.hasReportedUsage())
+				require.Equal(t, !tc.missing, result.Usage.hasReportedUsage())
 			})
 		}
 	}
@@ -112,8 +104,10 @@ func TestAnthropicCCForwardMissingUsageDoesNotReplay(t *testing.T) {
 			svc.httpUpstream = upstream
 			body := []byte(fmt.Sprintf(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}],"stream":%t}`, streaming))
 			result, err := svc.ForwardAsChatCompletions(context.Background(), c, newAnthropicAPIKeyAccountForTest(), body, nil)
-			require.Error(t, err)
-			require.Nil(t, result)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Zero(t, result.Usage.InputTokens)
+			require.Zero(t, result.Usage.OutputTokens)
 			require.Equal(t, 1, upstream.calls)
 		})
 	}
@@ -127,9 +121,9 @@ func TestAnthropicCCMissingUsageAfterDisconnectDoesNotWriteAgain(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
 		Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))}
 	result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(resp, c, "claude-opus-5-5", "claude-opus-5-5", nil, time.Now())
-	var missing *anthropicUsageMissingError
-	require.ErrorAs(t, err, &missing)
-	require.Nil(t, result)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.False(t, result.Usage.hasReportedUsage())
 	require.True(t, writer.failed)
 	require.Zero(t, writer.writesAfterError)
 	require.Zero(t, writer.flushesAfterError)

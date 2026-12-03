@@ -29,8 +29,8 @@ func (u *usageValidationUpstream) DoWithTLS(req *http.Request, proxyURL string, 
 }
 
 // Exercise Forward's result contract: the handler submits a nonnil result for
-// billing even when it accompanies an error. Missing metering must not return
-// a zero-valued result through that entry point.
+// billing even when it accompanies an error. Successful missing-usage responses
+// retain the upstream default of zero counters without replaying generation.
 func TestGatewayForwardUsageValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, passthrough := range []bool{false, true} {
@@ -42,6 +42,7 @@ func TestGatewayForwardUsageValidation(t *testing.T) {
 			name    string
 			stream  bool
 			body    string
+			missing bool
 			wantErr bool
 			partial bool
 			input   int
@@ -51,7 +52,7 @@ func TestGatewayForwardUsageValidation(t *testing.T) {
 				name:    "missing stream usage",
 				stream:  true,
 				body:    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-				wantErr: true,
+				missing: true,
 			},
 			{
 				name:   "terminal usage recovered",
@@ -68,7 +69,7 @@ func TestGatewayForwardUsageValidation(t *testing.T) {
 			{
 				name:    "missing nonstream usage",
 				body:    `{"type":"message","model":"claude-opus-5-5","content":[{"type":"text","text":"hello"}]}`,
-				wantErr: true,
+				missing: true,
 			},
 			{
 				name:   "nonstream usage retained",
@@ -109,7 +110,7 @@ func TestGatewayForwardUsageValidation(t *testing.T) {
 				svc := newForwardPartialUsageServiceForTest(nil)
 				svc.httpUpstream = upstream
 				result, err := svc.Forward(context.Background(), c, account, parsed)
-				require.Equal(t, 1, upstream.calls, "metering failure must not replay generation")
+				require.Equal(t, 1, upstream.calls, "usage presence must not replay generation")
 				if tc.wantErr {
 					require.Error(t, err)
 					var failover *UpstreamFailoverError
@@ -121,17 +122,14 @@ func TestGatewayForwardUsageValidation(t *testing.T) {
 						require.Equal(t, tc.output, result.Usage.OutputTokens)
 						return
 					}
-					var missing *anthropicUsageMissingError
-					require.ErrorAs(t, err, &missing)
-					require.Nil(t, result, "missing usage must never become a successful zero bill")
-					require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
+					require.Fail(t, "unexpected non-partial error fixture")
 					return
 				}
 				require.NoError(t, err)
 				require.NotNil(t, result)
 				require.Equal(t, tc.input, result.Usage.InputTokens)
 				require.Equal(t, tc.output, result.Usage.OutputTokens)
-				require.True(t, result.Usage.hasReportedUsage())
+				require.Equal(t, !tc.missing, result.Usage.hasReportedUsage())
 			})
 		}
 	}

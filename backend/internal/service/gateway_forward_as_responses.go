@@ -629,20 +629,6 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
 		return resultWithUsage(), fmt.Errorf("upstream stream ended without response")
 	}
-	if !usage.hasReportedUsage() {
-		// Record the shared metering failure, then emit the client's Responses
-		// JSON shape rather than the Anthropic error written by the raw handler.
-		MarkResponseCommitted(c)
-		meterResponse := *resp
-		meterResponse.Header = resp.Header.Clone()
-		if meterResponse.Header == nil {
-			meterResponse.Header = make(http.Header)
-		}
-		meterResponse.Header.Set("Content-Type", "application/json")
-		err := s.missingAnthropicUsage(c, &meterResponse, account)
-		writeResponsesError(c, http.StatusBadGateway, anthropicUsageMissingCode, anthropicUsageMissingMessage)
-		return nil, err
-	}
 
 	// Update usage from accumulated delta
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
@@ -754,16 +740,6 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		return resultWithUsage()
 	}
-	missingUsage := func() (*ForwardResult, error) {
-		MarkResponseCommitted(c)
-		err := s.missingAnthropicUsage(c, resp, account)
-		if !stream.clientDisconnected {
-			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
-				err: err, errType: anthropicUsageMissingCode, message: anthropicUsageMissingMessage,
-			})
-		}
-		return nil, err
-	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
@@ -847,9 +823,6 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
 			})
 		}
-		if !usage.hasReportedUsage() {
-			return missingUsage()
-		}
 		if stream.clientDisconnected {
 			return resultWithUsage(), nil
 		}
@@ -897,9 +870,6 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			stream.observe(event, string(payload))
 			if stream.upstreamErrType != "" {
 				break
-			}
-			if event.Type == "message_stop" && !usage.hasReportedUsage() {
-				return missingUsage()
 			}
 			processEvent(event)
 		}

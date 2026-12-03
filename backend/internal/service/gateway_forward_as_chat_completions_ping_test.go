@@ -172,14 +172,9 @@ func TestHandleCCStreamingFromAnthropic_PingDoesNotSetFirstToken(t *testing.T) {
 				&http.Response{Body: io.NopCloser(strings.NewReader("event: ping\ndata: " + tc.payload + "\n\n"))},
 				context, "gpt-5", "claude-sonnet-4.5", nil, time.Now(),
 			)
-			if tc.missing {
-				var missing *anthropicUsageMissingError
-				require.ErrorAs(t, err, &missing)
-				require.Nil(t, result)
-			} else {
-				require.NoError(t, err)
-				require.Nil(t, result.FirstTokenMs)
-			}
+			require.NoError(t, err)
+			require.Nil(t, result.FirstTokenMs)
+			require.Equal(t, !tc.missing, result.Usage.hasReportedUsage())
 			require.True(t, strings.HasPrefix(writer.Body.String(), ": ping\n\n"))
 		})
 	}

@@ -59,27 +59,9 @@ func TestResponsesAnthropicUsageValidation(t *testing.T) {
 				} else {
 					result, err = svc.handleResponsesBufferedStreamingResponse(resp, c, "public-model", "claude-opus-5-5", nil, time.Now(), apicompat.ResponsesClientToolMapping{}, account)
 				}
-				if tc.missing {
-					var missing *anthropicUsageMissingError
-					require.ErrorAs(t, err, &missing)
-					require.Nil(t, result)
-					require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
-					require.NotContains(t, rec.Body.String(), "response.completed")
-					ops, ok := GetOpsStreamError(c)
-					require.True(t, ok)
-					require.Equal(t, !streaming, ops.NonStream)
-					attempts, _ := c.Get(OpsUpstreamErrorsKey)
-					require.Equal(t, int64(986), attempts.([]*OpsUpstreamErrorEvent)[0].AccountID)
-					if streaming {
-						require.Contains(t, rec.Body.String(), "response.failed")
-					} else {
-						require.Equal(t, http.StatusBadGateway, rec.Code)
-					}
-					return
-				}
 				require.NoError(t, err)
 				require.NotNil(t, result)
-				require.True(t, result.Usage.hasReportedUsage())
+				require.Equal(t, !tc.missing, result.Usage.hasReportedUsage())
 				require.Equal(t, tc.input, result.Usage.InputTokens)
 				require.Equal(t, tc.output, result.Usage.OutputTokens)
 				body := rec.Body.String()

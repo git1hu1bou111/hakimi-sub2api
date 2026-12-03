@@ -952,18 +952,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		if dataLine == "" {
 			if anthropicStreamEventIsTerminal(eventName, "") {
-				if !usage.hasReportedUsage() {
-					return nil, "", nil, &anthropicUsageMissingError{}
-				}
 				sawTerminalEvent = true
 			}
 			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
 		}
 
 		if strings.TrimSpace(dataLine) == "[DONE]" {
-			if !usage.hasReportedUsage() {
-				return nil, dataLine, nil, &anthropicUsageMissingError{}
-			}
 			sawTerminalEvent = true
 			return []string{buildBlock("[DONE]")}, "[DONE]", nil, nil
 		}
@@ -977,9 +971,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if strings.EqualFold(eventName, "message_stop") || bytes.Contains(dataLineBytes, sseMessageStopValueBytes) {
 				if anthropicStreamEventIsTerminal(eventName, dataLine) {
-					if !usage.hasReportedUsage() {
-						return nil, dataLine, nil, &anthropicUsageMissingError{}
-					}
 					sawTerminalEvent = true
 				}
 			}
@@ -1090,9 +1081,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		usagePatch := s.extractSSEUsagePatch(event, eventName)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
-			if !usage.hasReportedUsage() && (usagePatch == nil || !usagePatch.usageReported) {
-				return nil, dataLine, usagePatch, &anthropicUsageMissingError{}
-			}
 			sawTerminalEvent = true
 		}
 		if !eventChanged {
@@ -1181,11 +1169,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			mergeSSEUsagePatch(usage, usagePatch)
 		}
 		if err != nil {
-			var missingUsage *anthropicUsageMissingError
-			if errors.As(err, &missingUsage) {
-				flushCarry()
-				return s.missingAnthropicUsage(c, resp, account)
-			}
 			if clientDisconnected {
 				// Do not wrap the SSE retry signal after the client is gone.
 				return fmt.Errorf("upstream stream failed after client disconnect: %v", err)
@@ -1250,9 +1233,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				if !sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				if !usage.hasReportedUsage() {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, s.missingAnthropicUsage(c, resp, account)
-				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
@@ -1261,9 +1241,6 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 				if sawTerminalEvent {
 					flushCarry()
-					if !usage.hasReportedUsage() {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, s.missingAnthropicUsage(c, resp, account)
-					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
@@ -1682,9 +1659,6 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 			return usage, err
 		}
 		return nil, err
-	}
-	if !usage.hasReportedUsage() {
-		return nil, s.missingAnthropicUsage(c, resp, account)
 	}
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens

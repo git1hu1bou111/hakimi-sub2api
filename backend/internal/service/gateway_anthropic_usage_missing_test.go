@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAnthropicPassthroughUsageGuard(t *testing.T) {
+func TestAnthropicPassthroughMissingUsagePreservesOfficialSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cases := []struct {
 		name       string
@@ -71,18 +71,10 @@ func TestAnthropicPassthroughUsageGuard(t *testing.T) {
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(tc.body))}
 			got, err := svc.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, newAnthropicAPIKeyAccountForTest(), time.Now(), "claude-opus-5-5")
 			require.NotNil(t, got)
-			if tc.missing {
-				var missing *anthropicUsageMissingError
-				require.ErrorAs(t, err, &missing)
-				require.Contains(t, rec.Body.String(), anthropicUsageMissingCode)
-				require.NotContains(t, rec.Body.String(), "event: message_stop")
-				require.NotContains(t, rec.Body.String(), "data: [DONE]")
-				return
-			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantInput, got.usage.InputTokens)
 			require.Equal(t, tc.wantOutput, got.usage.OutputTokens)
-			require.True(t, got.usage.hasReportedUsage())
+			require.Equal(t, !tc.missing, got.usage.hasReportedUsage())
 			wantBody := tc.body
 			if !strings.HasSuffix(wantBody, "\n") {
 				wantBody += "\n"
@@ -126,8 +118,8 @@ func TestAnthropicPassthroughNonStreamUsageGuard(t *testing.T) {
 		body   string
 		failed bool
 	}{
-		{name: "missing", body: `{"type":"message","content":[]}`, failed: true},
-		{name: "empty", body: `{"type":"message","usage":{}}`, failed: true},
+		{name: "missing", body: `{"type":"message","content":[]}`},
+		{name: "empty", body: `{"type":"message","usage":{}}`},
 		{name: "explicit zero", body: `{"type":"message","usage":{"input_tokens":0,"output_tokens":0}}`},
 		{name: "reported", body: `{"type":"message","usage":{"input_tokens":532,"output_tokens":174}}`},
 		{name: "error with explicit zero", body: `{"type":"error","error":{"type":"api_error","message":"failed"},"usage":{"input_tokens":0,"output_tokens":0}}`, failed: true},
@@ -146,7 +138,7 @@ func TestAnthropicPassthroughNonStreamUsageGuard(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, usage)
-			require.True(t, usage.hasReportedUsage())
+			require.Equal(t, tc.name != "missing" && tc.name != "empty", usage.hasReportedUsage())
 			require.Equal(t, tc.body, rec.Body.String())
 		})
 	}

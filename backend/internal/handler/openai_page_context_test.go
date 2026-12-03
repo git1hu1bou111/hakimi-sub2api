@@ -98,7 +98,62 @@ func TestNormalizeCodexThreadHintPreservesUnrelatedOutputs(t *testing.T) {
 	}
 }
 
-var codexTextContextNamesForTest = []string{"browser_info", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan"}
+var codexTextContextNamesForTest = []string{"browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan"}
+
+func TestNormalizeCodexBrowserTabsWithAndWithoutToolHistory(t *testing.T) {
+	// Match the captured browser_tabs wire shape without copying user content.
+	const output = "Available browser tabs:\n1. Example (https://example.invalid/)"
+	for _, tc := range []struct {
+		name    string
+		history []any
+	}{
+		{name: "without tool history"},
+		{name: "with tool history", history: []any{
+			map[string]any{"type": "function_call", "name": "read_file", "call_id": "call_real", "arguments": "{}"},
+			map[string]any{"type": "function_call_output", "call_id": "call_real", "output": "real result"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := append([]any{}, tc.history...)
+			items = append(items, pageContextItem("browser_tabs", output),
+				map[string]any{"role": "user", "content": "continue"})
+			body := pageContextRequest(t, items...)
+			h := &OpenAIGatewayHandler{}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			accepted := h.validateFunctionCallOutputRequest(c, body, zap.NewNop())
+			require.Equal(t, len(tc.history) > 0, accepted)
+			if !accepted {
+				require.Equal(t, 400, w.Code)
+				require.Contains(t, w.Body.String(), "function_call_output requires call_id")
+			}
+
+			got, changed := normalizeCodexUntrustedContext(body)
+			require.True(t, changed)
+			w = httptest.NewRecorder()
+			c, _ = gin.CreateTestContext(w)
+			require.True(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop()))
+			require.False(t, c.Writer.Written())
+			before := gjson.GetBytes(body, "input").Array()
+			after := gjson.GetBytes(got, "input").Array()
+			require.Len(t, after, len(before))
+			for i := range tc.history {
+				require.JSONEq(t, before[i].Raw, after[i].Raw)
+			}
+			context := after[len(tc.history)]
+			require.Equal(t, "message", context.Get("type").String())
+			require.Equal(t, "user", context.Get("role").String())
+			require.Equal(t, "input_text", context.Get("content.0.type").String())
+			require.Equal(t, "<external_browser_tabs>"+output+"</external_browser_tabs>", context.Get("content.0.text").String())
+			require.False(t, context.Get("id").Exists())
+			require.False(t, context.Get("call_id").Exists())
+			require.JSONEq(t, before[len(before)-1].Raw, after[len(after)-1].Raw)
+			again, changed := normalizeCodexUntrustedContext(got)
+			require.False(t, changed)
+			require.Equal(t, got, again)
+		})
+	}
+}
 
 func TestNormalizeCodexTerminalInfoIssue8991(t *testing.T) {
 	body := []byte(`{"model":"deepseek-flash","input":[{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"retest context"}]}`)
@@ -231,6 +286,7 @@ func TestNormalizeCodexAdditionalUntrustedContextPreservesRealAndMalformedOutput
 			{"namespace": nil},
 			{"namespace": 42},
 			{"output": []any{map[string]any{"type": "encrypted_content", "encrypted_content": "sealed"}}},
+			{"output": map[string]any{"text": "context"}},
 			{"output": nil},
 		} {
 			item := pageContextItem(name, "context")
