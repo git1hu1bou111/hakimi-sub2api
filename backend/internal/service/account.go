@@ -2440,6 +2440,18 @@ func (a *Account) IsAnthropicAPIKeyPassthroughEnabled() bool {
 	return ok && enabled
 }
 
+// IsAnthropicRawPassthroughEnabled 返回 Anthropic API Key 账号是否启用"全透传"：
+// 请求体、请求头、查询参数、响应头、响应体与流式字节全部原样转发，网关不改写内容。
+// 字段：accounts.extra.anthropic_raw_passthrough。
+// 字段缺失或类型不正确时，按 false（关闭）处理。
+func (a *Account) IsAnthropicRawPassthroughEnabled() bool {
+	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeAPIKey || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra["anthropic_raw_passthrough"].(bool)
+	return ok && enabled
+}
+
 // ShouldRecordFailedStreamUsage 返回该账号在流式中断重试全部失败后是否仍要记录上游已计量的 usage。
 // 字段：accounts.extra.record_failed_stream_usage。
 // 字段缺失或类型不正确时按 false（关闭）处理，因此默认行为与未引入该开关前完全一致。

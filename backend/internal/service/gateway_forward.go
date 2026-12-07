@@ -124,6 +124,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	// 账号级全透传：整条请求/响应链路原样转发，跳过模型映射、本地校验、
+	// web_search 模拟与所有 body 清洗。
+	if account != nil && account.IsAnthropicRawPassthroughEnabled() {
+		return s.forwardAnthropicRawPassthrough(ctx, c, account, parsed, startTime)
+	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {

@@ -30,6 +30,11 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return nil
 	}
 
+	// 账号级全透传：不做本地校验、模型映射与 body 清洗，count_tokens 原样转发。
+	if account != nil && account.IsAnthropicRawPassthroughEnabled() {
+		return s.forwardCountTokensAnthropicRawPassthrough(ctx, c, account, parsed)
+	}
+
 	validationModel := parsed.Model
 	if account != nil {
 		if account.IsBedrock() {
