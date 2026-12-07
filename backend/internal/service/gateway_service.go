@@ -811,6 +811,9 @@ type UpstreamFailoverError struct {
 	// 重试成功时该字段必须被丢弃，避免与成功结果重复计费；仅在重试全部耗尽、
 	// 且账号开启 ShouldRecordFailedStreamUsage 时用于补记上游成本。
 	PartialResult     *ForwardResult
+	// RawPassthroughVerbatim 表示触发 failover 的错误来自严格全透传账号：
+	// 重试全部耗尽时必须把该次上游状态码、响应头与 body 逐字节写回客户端。
+	RawPassthroughVerbatim bool
 	StreamFailedFrame *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
 }
 

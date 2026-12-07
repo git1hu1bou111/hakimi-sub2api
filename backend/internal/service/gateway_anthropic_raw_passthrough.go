@@ -158,7 +158,7 @@ func (s *GatewayService) forwardAnthropicRawPassthrough(
 			return nil, streamErr
 		}
 	} else {
-		usage, responseErr = s.handleAnthropicRawNonStreamingResponse(resp, c)
+		usage, responseErr = s.handleAnthropicRawNonStreamingResponse(resp, c, account)
 		if responseErr != nil {
 			return nil, responseErr
 		}
@@ -299,7 +299,27 @@ func (s *GatewayService) handleAnthropicRawPassthroughError(
 		}
 	}
 
-	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header)
+	if account != nil && account.IsAnthropicRawPassthroughFailoverEnabled() &&
+		rawPassthroughFailoverStatus(resp.StatusCode) && c.Writer.Size() == 0 {
+		return &ForwardResult{
+			RequestID:       resp.Header.Get("x-request-id"),
+			UpstreamHeaders: resp.Header,
+			Usage:           *parseClaudeUsageFromResponseBody(body),
+			Model:           parsedModel(parsed),
+			UpstreamModel:   parsedModel(parsed),
+		}, &UpstreamFailoverError{
+			StatusCode:             resp.StatusCode,
+			ResponseBody:           body,
+			ResponseHeaders:        resp.Header,
+			RawPassthroughVerbatim: true,
+			ClientStatusCode:       resp.StatusCode,
+		}
+	}
+	if account != nil && !account.ForwardsRawPassthroughErrorsVerbatim() {
+		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Upstream request failed"}}`)
+	}
+
+	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header, account)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -328,7 +348,7 @@ func parsedModel(parsed *ParsedRequest) string {
 }
 
 // handleAnthropicRawNonStreamingResponse 原样写回非流式响应 body。
-func (s *GatewayService) handleAnthropicRawNonStreamingResponse(resp *http.Response, c *gin.Context) (*ClaudeUsage, error) {
+func (s *GatewayService) handleAnthropicRawNonStreamingResponse(resp *http.Response, c *gin.Context, account *Account) (*ClaudeUsage, error) {
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
@@ -339,7 +359,7 @@ func (s *GatewayService) handleAnthropicRawNonStreamingResponse(resp *http.Respo
 	}
 	observer.ObserveAnthropic(body)
 
-	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header)
+	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header, account)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -365,7 +385,7 @@ func (s *GatewayService) handleAnthropicRawStreamingResponse(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 
-	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header)
+	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header, account)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "text/event-stream"
@@ -509,7 +529,7 @@ func (s *GatewayService) forwardCountTokensAnthropicRawPassthrough(
 		setOpsUpstreamError(c, resp.StatusCode, sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody)), "")
 	}
 
-	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header)
+	copyRawPassthroughResponseHeaders(c.Writer.Header(), resp.Header, account)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -520,9 +540,39 @@ func (s *GatewayService) forwardCountTokensAnthropicRawPassthrough(
 	return nil
 }
 
-// copyRawPassthroughResponseHeaders 复制上游响应头，仅剔除 hop-by-hop 头。
-func copyRawPassthroughResponseHeaders(dst http.Header, src http.Header) {
+// rawPassthroughFailoverStatus 判断该上游状态码是否允许同组换号。
+func rawPassthroughFailoverStatus(code int) bool {
+	switch code {
+	case 401, 403, 429:
+		return true
+	}
+	return code >= 500 && code <= 599
+}
+
+// WriteRawPassthroughFailureResponse 把全透传失败最后一跳的上游状态、响应头与 body 原样写回客户端。
+func WriteRawPassthroughFailureResponse(c *gin.Context, status int, headers http.Header, body []byte) {
+	if c == nil {
+		return
+	}
+	copyRawPassthroughResponseHeaders(c.Writer.Header(), headers, nil)
+	contentType := strings.TrimSpace(headers.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	c.Header("Content-Type", contentType)
+	c.Status(status)
+	_, _ = c.Writer.Write(body)
+	MarkResponseCommitted(c)
+}
+
+// copyRawPassthroughResponseHeaders 复制上游响应头：默认剔除 hop-by-hop 头后全部透传；
+// 账号关闭“透传全部响应头”时回退到网关白名单。
+func copyRawPassthroughResponseHeaders(dst http.Header, src http.Header, account *Account) {
 	if dst == nil || src == nil {
+		return
+	}
+	if account != nil && !account.ForwardsAllRawPassthroughHeaders() {
+		writeAnthropicPassthroughResponseHeaders(dst, src, nil)
 		return
 	}
 	for key, values := range src {

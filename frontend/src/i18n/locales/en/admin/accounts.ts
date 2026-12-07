@@ -842,6 +842,12 @@ export default {
         apiKeyPassthrough: 'Auto passthrough (auth only)',
         apiKeyPassthroughDesc:
           'Only applies to Anthropic API Key accounts. When enabled, messages/count_tokens are forwarded in passthrough mode with auth replacement only, while billing/concurrency/audit and safety filtering are preserved. Disable to roll back immediately.',
+        rawPassthrough: 'Anthropic strict raw passthrough',
+        rawPassthroughDesc: 'When enabled, this Anthropic API Key account freezes the inbound request body on /v1/messages and /v1/messages/count_tokens and skips all gateway sanitizing, model mapping, emulation interception and response/error rewriting, so request and response bytes pass through unchanged.',
+        rawPassthroughFailover: 'Allow group failover on upstream 401/403/429/5xx',
+        rawPassthroughNoSameAccountRetry: 'Disable same-account automatic retry',
+        rawPassthroughForwardAllHeaders: 'Forward all upstream non hop-by-hop response headers',
+        rawPassthroughForwardErrors: 'Return 4xx/5xx error body and status byte-for-byte',
         apiKeyAuthScheme: 'Upstream auth scheme',
         apiKeyAuthSchemeDesc: 'Choose the API key auth header used when forwarding to an Anthropic-compatible upstream. Ollama Cloud uses Authorization: Bearer.',
         apiKeyAuthSchemeXApiKey: 'x-api-key',

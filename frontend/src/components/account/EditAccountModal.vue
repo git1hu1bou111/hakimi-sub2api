@@ -2444,6 +2444,54 @@
         </div>
       </div>
 
+      <!-- Anthropic API Key 严格全透传 -->
+      <div
+        v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.rawPassthrough') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.anthropic.rawPassthroughDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            @click="anthropicRawPassthroughEnabled = !anthropicRawPassthroughEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              anthropicRawPassthroughEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                anthropicRawPassthroughEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+        <div v-if="anthropicRawPassthroughEnabled" class="mt-4 space-y-3">
+          <label class="flex items-center justify-between gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <span>{{ t('admin.accounts.anthropic.rawPassthroughFailover') }}</span>
+            <input v-model="anthropicRawPassthroughFailoverEnabled" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          </label>
+          <label class="flex items-center justify-between gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <span>{{ t('admin.accounts.anthropic.rawPassthroughNoSameAccountRetry') }}</span>
+            <input v-model="anthropicRawPassthroughNoSameAccountRetry" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          </label>
+          <label class="flex items-center justify-between gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <span>{{ t('admin.accounts.anthropic.rawPassthroughForwardAllHeaders') }}</span>
+            <input v-model="anthropicRawPassthroughForwardAllHeaders" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          </label>
+          <label class="flex items-center justify-between gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <span>{{ t('admin.accounts.anthropic.rawPassthroughForwardErrors') }}</span>
+            <input v-model="anthropicRawPassthroughForwardErrors" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          </label>
+        </div>
+      </div>
+
       <div
         v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -4232,6 +4280,11 @@ type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
+const anthropicRawPassthroughEnabled = ref(false)
+const anthropicRawPassthroughFailoverEnabled = ref(true)
+const anthropicRawPassthroughNoSameAccountRetry = ref(true)
+const anthropicRawPassthroughForwardAllHeaders = ref(true)
+const anthropicRawPassthroughForwardErrors = ref(true)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
@@ -4750,6 +4803,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexFingerprintMode.value = 'off'
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
+  anthropicRawPassthroughEnabled.value = false
+  anthropicRawPassthroughFailoverEnabled.value = true
+  anthropicRawPassthroughNoSameAccountRetry.value = true
+  anthropicRawPassthroughForwardAllHeaders.value = true
+  anthropicRawPassthroughForwardErrors.value = true
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
@@ -4815,6 +4873,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
+    anthropicRawPassthroughEnabled.value = extra?.anthropic_raw_passthrough === true
+    anthropicRawPassthroughFailoverEnabled.value = extra?.anthropic_raw_passthrough_failover !== false
+    anthropicRawPassthroughNoSameAccountRetry.value = extra?.anthropic_raw_passthrough_no_same_account_retry !== false
+    anthropicRawPassthroughForwardAllHeaders.value = extra?.anthropic_raw_passthrough_forward_all_headers !== false
+    anthropicRawPassthroughForwardErrors.value = extra?.anthropic_raw_passthrough_forward_errors !== false
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
       : 'x_api_key'
@@ -6282,6 +6345,19 @@ const handleSubmit = async () => {
         newExtra.anthropic_passthrough = true
       } else {
         delete newExtra.anthropic_passthrough
+      }
+      if (anthropicRawPassthroughEnabled.value) {
+        newExtra.anthropic_raw_passthrough = true
+        newExtra.anthropic_raw_passthrough_failover = anthropicRawPassthroughFailoverEnabled.value
+        newExtra.anthropic_raw_passthrough_no_same_account_retry = anthropicRawPassthroughNoSameAccountRetry.value
+        newExtra.anthropic_raw_passthrough_forward_all_headers = anthropicRawPassthroughForwardAllHeaders.value
+        newExtra.anthropic_raw_passthrough_forward_errors = anthropicRawPassthroughForwardErrors.value
+      } else {
+        delete newExtra.anthropic_raw_passthrough
+        delete newExtra.anthropic_raw_passthrough_failover
+        delete newExtra.anthropic_raw_passthrough_no_same_account_retry
+        delete newExtra.anthropic_raw_passthrough_forward_all_headers
+        delete newExtra.anthropic_raw_passthrough_forward_errors
       }
       if (anthropicAPIKeyAuthScheme.value === 'authorization_bearer') {
         newExtra.anthropic_apikey_auth_scheme = 'authorization_bearer'

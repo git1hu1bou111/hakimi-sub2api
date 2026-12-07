@@ -2017,6 +2017,11 @@ func (p *pendingFailedStreamUsage) exhaust(log *zap.Logger) {
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	// 严格全透传账号的同组换号耗尽后，最后一跳的上游错误必须逐字节原样回传。
+	if failoverErr.RawPassthroughVerbatim {
+		service.WriteRawPassthroughFailureResponse(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody)
+		return
+	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {

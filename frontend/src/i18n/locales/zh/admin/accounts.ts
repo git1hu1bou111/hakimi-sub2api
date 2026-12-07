@@ -960,6 +960,12 @@ export default {
         apiKeyPassthrough: '自动透传（仅替换认证）',
         apiKeyPassthroughDesc:
           '仅对 Anthropic API Key 生效。开启后，messages/count_tokens 请求将透传上游并仅替换认证，保留计费/并发/审计及必要安全过滤；关闭即可回滚到现有兼容链路。',
+        rawPassthrough: 'Anthropic 严格全透传',
+        rawPassthroughDesc: '开启后，该 Anthropic API Key 账号在 /v1/messages 与 /v1/messages/count_tokens 链路冻结入站原始请求体并跳过全部网关清洗、模型映射、模拟拦截与响应/错误改写，确保请求体与响应体字节级原样透传。',
+        rawPassthroughFailover: '上游 401/403/429/5xx 允许同组换号',
+        rawPassthroughNoSameAccountRetry: '禁止同账号自动重试',
+        rawPassthroughForwardAllHeaders: '透传上游全部非 hop-by-hop 响应头',
+        rawPassthroughForwardErrors: '4xx/5xx 错误响应体与状态码字节级原样回传',
         apiKeyAuthScheme: '上游认证方式',
         apiKeyAuthSchemeDesc: '选择转发到 Anthropic-compatible 上游时使用的 API Key 认证头。Ollama Cloud 使用 Authorization: Bearer。',
         apiKeyAuthSchemeXApiKey: 'x-api-key',

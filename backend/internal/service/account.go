@@ -2452,6 +2452,32 @@ func (a *Account) IsAnthropicRawPassthroughEnabled() bool {
 	return ok && enabled
 }
 
+// rawPassthroughExtraBool 读取全透传相关的布尔扩展字段，缺省返回 def。
+func (a *Account) rawPassthroughExtraBool(key string, def bool) bool {
+	if a == nil || a.Extra == nil {
+		return def
+	}
+	if v, ok := a.Extra[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+// IsAnthropicRawPassthroughFailoverEnabled 上游 401/403/429/5xx 时是否允许同组换号。
+func (a *Account) IsAnthropicRawPassthroughFailoverEnabled() bool {
+	return a.IsAnthropicRawPassthroughEnabled() && a.rawPassthroughExtraBool("anthropic_raw_passthrough_failover", false)
+}
+
+// ForwardsAllRawPassthroughHeaders 是否透传上游全部非 hop-by-hop 响应头。
+func (a *Account) ForwardsAllRawPassthroughHeaders() bool {
+	return a.rawPassthroughExtraBool("anthropic_raw_passthrough_forward_all_headers", true)
+}
+
+// ForwardsRawPassthroughErrorsVerbatim 是否把 4xx/5xx 错误响应与状态码原样回传。
+func (a *Account) ForwardsRawPassthroughErrorsVerbatim() bool {
+	return a.rawPassthroughExtraBool("anthropic_raw_passthrough_forward_errors", true)
+}
+
 // ShouldRecordFailedStreamUsage 返回该账号在流式中断重试全部失败后是否仍要记录上游已计量的 usage。
 // 字段：accounts.extra.record_failed_stream_usage。
 // 字段缺失或类型不正确时按 false（关闭）处理，因此默认行为与未引入该开关前完全一致。
