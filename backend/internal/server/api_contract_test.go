@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -1484,6 +1485,7 @@ func newContractDeps(t *testing.T) *contractDeps {
 
 	userService := service.NewUserService(userRepo, nil, nil, nil)
 	apiKeyService := service.NewAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, nil, apiKeyCache, cfg)
+	t.Cleanup(func() { require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background())) })
 
 	usageRepo := newStubUsageLogRepo()
 	usageService := service.NewUsageService(usageRepo, userRepo, nil, nil)
@@ -2324,11 +2326,23 @@ func (stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) (i
 }
 
 type stubApiKeyRepo struct {
+	mu  sync.RWMutex
 	now time.Time
 
 	nextID int64
 	byID   map[int64]*service.APIKey
 	byKey  map[string]*service.APIKey
+}
+
+// cloneContractAPIKey detaches the mutable last-used metadata from repo state.
+// Other nested fixture values are read-only for the asynchronous writer.
+func cloneContractAPIKey(key *service.APIKey) *service.APIKey {
+	clone := *key
+	if key.LastUsedAt != nil {
+		usedAt := *key.LastUsedAt
+		clone.LastUsedAt = &usedAt
+	}
+	return &clone
 }
 
 func newStubApiKeyRepo(now time.Time) *stubApiKeyRepo {
@@ -2341,6 +2355,8 @@ func newStubApiKeyRepo(now time.Time) *stubApiKeyRepo {
 }
 
 func (r *stubApiKeyRepo) MustSeed(key *service.APIKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if key == nil {
 		return
 	}
@@ -2350,6 +2366,8 @@ func (r *stubApiKeyRepo) MustSeed(key *service.APIKey) {
 }
 
 func (r *stubApiKeyRepo) Create(ctx context.Context, key *service.APIKey) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if key == nil {
 		return errors.New("nil key")
 	}
@@ -2370,15 +2388,18 @@ func (r *stubApiKeyRepo) Create(ctx context.Context, key *service.APIKey) error 
 }
 
 func (r *stubApiKeyRepo) GetByID(ctx context.Context, id int64) (*service.APIKey, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	key, ok := r.byID[id]
 	if !ok {
 		return nil, service.ErrAPIKeyNotFound
 	}
-	clone := *key
-	return &clone, nil
+	return cloneContractAPIKey(key), nil
 }
 
 func (r *stubApiKeyRepo) GetKeyAndOwnerID(ctx context.Context, id int64) (string, int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	key, ok := r.byID[id]
 	if !ok {
 		return "", 0, service.ErrAPIKeyNotFound
@@ -2387,12 +2408,13 @@ func (r *stubApiKeyRepo) GetKeyAndOwnerID(ctx context.Context, id int64) (string
 }
 
 func (r *stubApiKeyRepo) GetByKey(ctx context.Context, key string) (*service.APIKey, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	found, ok := r.byKey[key]
 	if !ok {
 		return nil, service.ErrAPIKeyNotFound
 	}
-	clone := *found
-	return &clone, nil
+	return cloneContractAPIKey(found), nil
 }
 
 func (r *stubApiKeyRepo) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
@@ -2400,6 +2422,8 @@ func (r *stubApiKeyRepo) GetByKeyForAuth(ctx context.Context, key string) (*serv
 }
 
 func (r *stubApiKeyRepo) Update(ctx context.Context, key *service.APIKey, _ service.APIKeyUpdateFields) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if key == nil {
 		return errors.New("nil key")
 	}
@@ -2416,6 +2440,8 @@ func (r *stubApiKeyRepo) Update(ctx context.Context, key *service.APIKey, _ serv
 }
 
 func (r *stubApiKeyRepo) Delete(ctx context.Context, id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	key, ok := r.byID[id]
 	if !ok {
 		return service.ErrAPIKeyNotFound
@@ -2430,6 +2456,8 @@ func (r *stubApiKeyRepo) DeleteWithAudit(ctx context.Context, id int64) error {
 }
 
 func (r *stubApiKeyRepo) ListByUserID(ctx context.Context, userID int64, params pagination.PaginationParams, _ service.APIKeyListFilters) ([]service.APIKey, *pagination.PaginationResult, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	ids := make([]int64, 0, len(r.byID))
 	for id := range r.byID {
 		if r.byID[id].UserID == userID {
@@ -2449,8 +2477,7 @@ func (r *stubApiKeyRepo) ListByUserID(ctx context.Context, userID int64, params 
 
 	out := make([]service.APIKey, 0, end-start)
 	for _, id := range ids[start:end] {
-		clone := *r.byID[id]
-		out = append(out, clone)
+		out = append(out, *cloneContractAPIKey(r.byID[id]))
 	}
 
 	total := int64(len(ids))
@@ -2468,6 +2495,8 @@ func (r *stubApiKeyRepo) ListByUserID(ctx context.Context, userID int64, params 
 }
 
 func (r *stubApiKeyRepo) VerifyOwnership(ctx context.Context, userID int64, apiKeyIDs []int64) ([]int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if len(apiKeyIDs) == 0 {
 		return []int64{}, nil
 	}
@@ -2487,6 +2516,8 @@ func (r *stubApiKeyRepo) VerifyOwnership(ctx context.Context, userID int64, apiK
 }
 
 func (r *stubApiKeyRepo) CountByUserID(ctx context.Context, userID int64) (int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	var count int64
 	for _, key := range r.byID {
 		if key.UserID == userID {
@@ -2497,6 +2528,8 @@ func (r *stubApiKeyRepo) CountByUserID(ctx context.Context, userID int64) (int64
 }
 
 func (r *stubApiKeyRepo) ExistsByKey(ctx context.Context, key string) (bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	_, ok := r.byKey[key]
 	return ok, nil
 }
@@ -2514,6 +2547,8 @@ func (r *stubApiKeyRepo) ClearGroupIDByGroupID(ctx context.Context, groupID int6
 }
 
 func (r *stubApiKeyRepo) UpdateGroupIDByUserAndGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var updated int64
 	for id, key := range r.byID {
 		if key.UserID != userID || key.GroupID == nil || *key.GroupID != oldGroupID {
@@ -2546,16 +2581,24 @@ func (r *stubApiKeyRepo) IncrementQuotaUsed(ctx context.Context, id int64, amoun
 }
 
 func (r *stubApiKeyRepo) UpdateLastUsed(ctx context.Context, id int64, usedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	key, ok := r.byID[id]
 	if !ok {
 		return service.ErrAPIKeyNotFound
 	}
-	ts := usedAt
-	key.LastUsedAt = &ts
-	key.UpdatedAt = usedAt
-	clone := *key
-	r.byID[id] = &clone
-	r.byKey[clone.Key] = &clone
+	// Match production monotonic writes, without changing a snapshot already
+	// returned to an authorization caller.
+	clone := cloneContractAPIKey(key)
+	if clone.LastUsedAt == nil || usedAt.After(*clone.LastUsedAt) {
+		ts := usedAt
+		clone.LastUsedAt = &ts
+	}
+	if usedAt.After(clone.UpdatedAt) {
+		clone.UpdatedAt = usedAt
+	}
+	r.byID[id] = clone
+	r.byKey[clone.Key] = clone
 	return nil
 }
 
@@ -2973,3 +3016,56 @@ var (
 	_ service.UsageLogRepository         = (*stubUsageLogRepo)(nil)
 	_ service.SettingRepository          = (*stubSettingRepo)(nil)
 )
+
+// Exercise the same fixture used by HTTP contracts while the last-used writer
+// runs asynchronously. Returned metadata snapshots must stay detached.
+func TestContractAPIKeyRepoConcurrentLastUsed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	repo := newStubApiKeyRepo(now)
+	repo.MustSeed(&service.APIKey{ID: 1, UserID: 2, Key: "fixture-key", UpdatedAt: now})
+	require.NoError(t, repo.UpdateLastUsed(ctx, 1, now))
+	original, err := repo.GetByID(ctx, 1)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func(writer bool) {
+			defer wg.Done()
+			for i := 1; i <= 128; i++ {
+				if writer {
+					if err := repo.UpdateLastUsed(ctx, 1, now.Add(time.Duration(i)*time.Second)); err != nil {
+						t.Errorf("last-used update: %v", err)
+						return
+					}
+					continue
+				}
+				if _, err := repo.GetByID(ctx, 1); err != nil {
+					t.Errorf("GetByID: %v", err)
+					return
+				}
+				if _, err := repo.GetByKey(ctx, "fixture-key"); err != nil {
+					t.Errorf("GetByKey: %v", err)
+					return
+				}
+				if _, _, err := repo.ListByUserID(ctx, 2, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{}); err != nil {
+					t.Errorf("ListByUserID: %v", err)
+					return
+				}
+			}
+		}(worker%2 == 0)
+	}
+	wg.Wait()
+	latest, err := repo.GetByID(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(128*time.Second), *latest.LastUsedAt)
+	require.Equal(t, now, *original.LastUsedAt, "a returned snapshot must not be changed by a later write")
+	*latest.LastUsedAt = now.Add(-time.Hour)
+	stillStored, err := repo.GetByID(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(128*time.Second), *stillStored.LastUsedAt, "mutating a returned timestamp must not alter repo state")
+	require.NoError(t, repo.UpdateLastUsed(ctx, 1, now))
+	stillStored, err = repo.GetByID(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(128*time.Second), *stillStored.LastUsedAt, "older completions must not move last-used backwards")
+}
