@@ -94,9 +94,9 @@ func TestDefaultDownstreamTierHTTP(t *testing.T) {
 					case "chat-raw-sse":
 						r, err = svc.streamRawChatCompletions(c, upstream, account, model, model, model, nil, nil, start, 0)
 					case "responses-from-chat-json":
-						r, err = svc.bufferChatCompletionsAsResponses(c, upstream, model, nil, nil, false, nil, model, model, nil, nil, start)
+						r, err = svc.bufferChatCompletionsAsResponses(c, upstream, account, model, nil, nil, false, nil, model, model, nil, nil, start)
 					case "responses-from-chat-sse":
-						r, err = svc.streamChatCompletionsAsResponses(c, upstream, model, nil, nil, false, nil, model, model, nil, nil, start)
+						r, err = svc.streamChatCompletionsAsResponses(c, upstream, account, model, nil, nil, false, nil, model, model, nil, nil, start)
 					}
 					if r != nil {
 						usage = r.Usage

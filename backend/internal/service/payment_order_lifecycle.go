@@ -27,10 +27,19 @@ const (
 	rateLimitModeFixed         = "fixed"
 	checkPaidResultAlreadyPaid = "already_paid"
 	checkPaidResultCancelled   = "cancelled"
+	// checkPaidResultQueryFailed means the upstream status is unknown: the
+	// order may already be paid, so expiry must not close it yet.
+	checkPaidResultQueryFailed = "query_failed"
 
 	recoverablePaymentReconcileLimit          = 20
 	recoverablePaymentReconcileCandidateLimit = 500
 	recoverablePaymentReconcileLookback       = 2 * time.Hour
+
+	// paymentExpiryQueryRetryWindow bounds how long the expiry job keeps a
+	// timed-out order pending while the upstream status query keeps failing.
+	// After it the order expires anyway; a late success webhook still
+	// recovers it.
+	paymentExpiryQueryRetryWindow = time.Hour
 )
 
 type checkPaidOptions struct {
@@ -134,8 +143,13 @@ func (s *PaymentService) cancelCore(ctx context.Context, o *dbent.PaymentOrder, 
 			return checkPaidResultAlreadyPaid, nil
 		}
 	} else if o.PaymentTradeNo != "" || o.PaymentType != "" {
-		if s.checkPaid(ctx, o) == checkPaidResultAlreadyPaid {
+		switch s.checkPaid(ctx, o) {
+		case checkPaidResultAlreadyPaid:
 			return checkPaidResultAlreadyPaid, nil
+		case checkPaidResultQueryFailed:
+			if fs == OrderStatusExpired && time.Since(o.ExpiresAt) < paymentExpiryQueryRetryWindow {
+				return checkPaidResultQueryFailed, nil
+			}
 		}
 	}
 	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(o.ID), paymentorder.StatusEQ(OrderStatusPending)).SetStatus(fs).Save(ctx)
@@ -192,7 +206,7 @@ func (s *PaymentService) checkPaidWithProvider(ctx context.Context, o *dbent.Pay
 	finishProviderCall()
 	if err != nil {
 		slog.Warn("query upstream failed", "orderID", o.ID, "error", err)
-		return ""
+		return checkPaidResultQueryFailed
 	}
 	if resp == nil || (isUSDTOrder(o) && validateUSDTQueryBinding(o, resp) != nil) {
 		return ""
@@ -480,6 +494,10 @@ func (s *PaymentService) ExpireTimedOutOrders(ctx context.Context) (int, error) 
 		outcome, _ := s.cancelCore(ctx, o, OrderStatusExpired, "system", "order expired")
 		if outcome == checkPaidResultAlreadyPaid {
 			slog.Info("order was paid during expiry", "orderID", o.ID)
+			continue
+		}
+		if outcome == checkPaidResultQueryFailed {
+			slog.Warn("upstream query failed, keeping order pending for the next expiry run", "orderID", o.ID)
 			continue
 		}
 		if outcome != "" {

@@ -2,8 +2,8 @@
 
 package handler
 
-// Frozen pre-optimization oracle from 175e7fb. Do not simplify these routines
-// with the production implementation: differential tests need independent paths.
+// Reference implementation using a full input decode, based on 175e7fb and
+// updated for the v0.2.28 agent context and heartbeat wire behavior.
 // openai_page_context.go SHA256 before modification:
 // A1D20A57C80F05D7F8A96A9E52D243A5CF5DFF934A4C465DC223C7A1AF51DD56
 import (
@@ -15,10 +15,7 @@ import (
 )
 
 func legacyCodexNormalizeUntrustedContext(body []byte) ([]byte, bool) {
-	if !legacyCodexMayContainCallOutputCandidate(body,
-		"codex_apps_open_page", "codex_apps_selected_page_part_",
-		"browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan", "thread_hint",
-	) || !hasUniqueJSONMembers(body) {
+	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -51,10 +48,18 @@ func legacyCodexNormalizeUntrustedContext(body []byte) ([]byte, bool) {
 		}
 		name := readString("name")
 		var output *string
-		if json.Unmarshal(item["output"], &output) != nil || output == nil || !legacyCodexValidUntrustedContext(name, *output) {
+		if json.Unmarshal(item["output"], &output) != nil || output == nil {
 			continue
 		}
-		text := "<external_" + name + ">" + *output + "</external_" + name + ">"
+		tag := name
+		if knownCodexUntrustedContextName(name) {
+			if !legacyCodexValidUntrustedContext(name, *output) {
+				continue
+			}
+		} else if !codexContextTagName.MatchString(name) {
+			tag = "agent_context"
+		}
+		text := "<external_" + tag + ">" + *output + "</external_" + tag + ">"
 		if validCodexPageContext(name, *output) {
 			text = "<external_" + name + ">\n" + *output + "\n</external_" + name + ">"
 		}
@@ -116,7 +121,7 @@ func legacyCodexNormalizeAutomation(body []byte) ([]byte, bool) {
 	if !legacyCodexMayContainCallOutputCandidate(body, "automation_update") {
 		return body, false
 	}
-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
 }
 
 func legacyCodexNormalizeDelegation(body []byte) ([]byte, bool) {

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
@@ -17,13 +19,27 @@ const codexContextWindowID = `(?:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9
 
 var codexThreadHint = regexp.MustCompile(`^Agent name: /(?:root(?:/[a-z0-9_]+)*|morpheus)\nFirst context window id: ` + codexContextWindowID + `\nCurrent context window id: ` + codexContextWindowID + `(?:\n|$)`)
 
+// codexContextTagName is the shape of the context names Codex derives from
+// its context keys; only such names are safe to embed in a tag.
+var codexContextTagName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
+
+// mayContainCodexAgentContext is the cheap gate for agent context outputs.
+// Names are not enumerated: Codex keeps adding context tools, and any agent
+// namespace output without a call_id is injected context, not a tool result.
+// The type and namespace are JSON strings, which appear literally unless a
+// \u escape spells their letters; without either the body cannot match.
+func mayContainCodexAgentContext(body []byte) bool {
+	if !service.JSONMayEscapePlainASCII(body) &&
+		(!bytes.Contains(body, []byte("function_call_output")) || !bytes.Contains(body, []byte("agent"))) {
+		return false
+	}
+	return service.ResponsesInputHasAgentFunctionCallOutput(body)
+}
+
 // Codex injects external context as standalone outputs, without a model tool call.
 // Use the legacy user-message representation for HTTP Responses interoperability.
 func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body,
-		"codex_apps_open_page", "codex_apps_selected_page_part_",
-		"browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan", "thread_hint",
-	) || !hasUniqueJSONMembers(body) {
+	if !mayContainCodexAgentContext(body) || !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -59,13 +75,9 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		if json.Unmarshal(item["output"], &output) != nil || output == nil {
 			continue
 		}
-		valid, pageContext := validCodexUntrustedContext(name, *output)
-		if !valid {
+		text, ok := codexUntrustedContextText(name, *output)
+		if !ok {
 			continue
-		}
-		text := "<external_" + name + ">" + *output + "</external_" + name + ">"
-		if pageContext {
-			text = "<external_" + name + ">\n" + *output + "\n</external_" + name + ">"
 		}
 		message := map[string]any{
 			"type": "message",
@@ -95,6 +107,40 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return encoded, true
+}
+
+// codexUntrustedContextText renders an agent context output as user text.
+// Known context names keep their existing tags and format checks. Any other
+// name is still context when it comes from the agent namespace, so it is
+// rendered the way Codex renders context when it does not send it as a tool
+// output: <external_{name}>. The name is client supplied, so it is only used
+// as a tag when it has the shape Codex derives names in; anything else falls
+// back to a generic tag.
+func codexUntrustedContextText(name, output string) (string, bool) {
+	if !knownCodexUntrustedContextName(name) {
+		tag := "agent_context"
+		if codexContextTagName.MatchString(name) {
+			tag = name
+		}
+		return "<external_" + tag + ">" + output + "</external_" + tag + ">", true
+	}
+	valid, pageContext := validCodexUntrustedContext(name, output)
+	if !valid {
+		return "", false
+	}
+	text := "<external_" + name + ">" + output + "</external_" + name + ">"
+	if pageContext {
+		text = "<external_" + name + ">\n" + output + "\n</external_" + name + ">"
+	}
+	return text, true
+}
+
+func knownCodexUntrustedContextName(name string) bool {
+	switch name {
+	case "thread_hint", "codex_apps_open_page", "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan":
+		return true
+	}
+	return codexSelectedPageName.MatchString(name)
 }
 
 // The second result reuses page validation when choosing the message format;

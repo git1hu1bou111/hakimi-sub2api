@@ -181,7 +181,9 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 	if usdtNeedsPaymentReview(o, now) {
 		return s.requireUSDTReview(ctx, o, tradeNo)
 	}
-	allowedStatus := paymentorder.Or(paymentorder.StatusEQ(OrderStatusPending), paymentorder.StatusEQ(OrderStatusCancelled), paymentorder.StatusEQ(OrderStatusExpired))
+	// Hosted cashiers can confirm a payment long after a local expiry. USDT
+	// uses its own deadline and manual-review workflow.
+	allowedStatus := paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired)
 	if isUSDTOrder(o) {
 		allowedStatus = paymentorder.And(paymentorder.StatusEQ(OrderStatusPending), paymentorder.ExpiresAtGT(now))
 	}

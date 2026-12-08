@@ -201,7 +201,7 @@ func (s *OpenAIGatewayService) RecordGrokSafetyRejectionUsage(ctx context.Contex
 			result.Model = grokDefaultResponsesModel
 		}
 	}
-	billingModels := openAIRecordUsageBillingModels(result, in.ChannelUsageFields)
+	billingModels := s.openAIRecordUsageBillingModels(ctx, in.APIKey, result, in.ChannelUsageFields)
 	rng := rand.New(rand.NewSource(time.Now().UnixNano())) //nolint:gosec // 仅用于用量形态随机化，不涉及安全用途
 	plan, err := s.buildGrokSafetyBillingPlan(ctx, in.APIKey, in.Account, billingModels, params, pricingAt, rng)
 	if err != nil {
