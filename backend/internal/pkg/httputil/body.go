@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -307,6 +308,16 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
 	}
 
+	// A request without any raw control byte cannot grow during normalization,
+	// regardless of quoting or escaping. Only large bodies pay for this scan;
+	// if it finds a control, the original state machine remains authoritative.
+	if len(body) >= 1024 && indexLenientJSONControl(body) == len(body) {
+		if err := ctx.Err(); err != nil {
+			return requestBodyBuffer{}, err
+		}
+		return requestBodyBuffer{data: body}, nil
+	}
+
 	normalizedSize := int64(len(body))
 	inString := false
 	escaped := false
@@ -363,6 +374,31 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 		return requestBodyBuffer{}, err
 	}
 	return requestBodyBuffer{data: out, charged: normalizedSize}, nil
+}
+
+// indexLenientJSONControl returns the first C0 or DEL byte, or len(body).
+// Its bounded word loads do not require alignment or unsafe memory access.
+// Quotes, backslashes, UTF-8 and arbitrary high-bit bytes are ordinary here.
+func indexLenientJSONControl(body []byte) int {
+	const low = uint64(0x0101010101010101)
+	const high = uint64(0x8080808080808080)
+	i := 0
+	for len(body)-i >= 8 {
+		word := binary.LittleEndian.Uint64(body[i : i+8])
+		control := (word - 0x2020202020202020) & ^word & high
+		del := word ^ (low * 0x7f)
+		if control|((del-low) & ^del & high) != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(body) {
+		if isJSONControlByte(body[i]) {
+			return i
+		}
+		i++
+	}
+	return i
 }
 
 func trimUTF8BOM(body []byte) []byte {

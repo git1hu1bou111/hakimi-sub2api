@@ -56,11 +56,15 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		}
 		name := readString("name")
 		var output *string
-		if json.Unmarshal(item["output"], &output) != nil || output == nil || !validCodexUntrustedContext(name, *output) {
+		if json.Unmarshal(item["output"], &output) != nil || output == nil {
+			continue
+		}
+		valid, pageContext := validCodexUntrustedContext(name, *output)
+		if !valid {
 			continue
 		}
 		text := "<external_" + name + ">" + *output + "</external_" + name + ">"
-		if validCodexPageContext(name, *output) {
+		if pageContext {
 			text = "<external_" + name + ">\n" + *output + "\n</external_" + name + ">"
 		}
 		message := map[string]any{
@@ -93,20 +97,23 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 	return encoded, true
 }
 
-func validCodexUntrustedContext(name, output string) bool {
+// The second result reuses page validation when choosing the message format;
+// snapshots need only one uniqueness scan and JSON decode per normalization.
+func validCodexUntrustedContext(name, output string) (valid, pageContext bool) {
 	switch name {
 	case "thread_hint":
-		return codexThreadHint.MatchString(output)
+		return codexThreadHint.MatchString(output), false
 	case "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "ide_context":
-		return strings.TrimSpace(output) != ""
+		return strings.TrimSpace(output) != "", false
 	case "untrusted_content":
 		// Codex's fallback for an unnamed context source can carry any text, including an empty value.
-		return true
+		return true, false
 	case "proposed_plan":
 		// Codex splits an approved plan by byte length, so a chunk can be all whitespace.
-		return output != ""
+		return output != "", false
 	default:
-		return validCodexPageContext(name, output)
+		valid = validCodexPageContext(name, output)
+		return valid, valid
 	}
 }
 

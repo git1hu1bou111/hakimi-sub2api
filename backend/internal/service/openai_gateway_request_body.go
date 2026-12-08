@@ -777,21 +777,45 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 			items = append(items, item.Raw)
 			return true
 		}
-		if hasDuplicateJSONObjectKeys(item) {
-			fallback = true
+		// Duplicate detection already visits every member. Read the small
+		// metadata fields in that same pass instead of rescanning large content
+		// strings for each Get. Keep checking all keys, including unknown ones,
+		// so duplicate-key input still uses the decoder's last-value semantics.
+		seen := make(map[string]struct{})
+		var typeValue, idValue, encrypted, summary, callID gjson.Result
+		item.ForEach(func(key, value gjson.Result) bool {
+			if _, exists := seen[key.Str]; exists {
+				fallback = true
+				return false
+			}
+			seen[key.Str] = struct{}{}
+			switch key.Str {
+			case "type":
+				typeValue = value
+			case "id":
+				idValue = value
+			case "encrypted_content":
+				encrypted = value
+			case "summary":
+				summary = value
+			case "call_id":
+				callID = value
+			}
+			return true
+		})
+		if fallback {
 			return false
 		}
-		typ := strings.TrimSpace(item.Get("type").String())
-		id := strings.TrimSpace(item.Get("id").String())
-		encrypted := item.Get("encrypted_content")
+		typ := strings.TrimSpace(typeValue.String())
+		id := strings.TrimSpace(idValue.String())
 		if (typ == "reasoning" && (encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "")) ||
 			(typ == "item_reference" && strings.HasPrefix(id, "rs_")) {
 			changed = true
 			return true
 		}
 		stripID := typ == "reasoning" && strings.HasPrefix(id, "rs_")
-		addSummary := typ == "reasoning" && item.Get("summary").Type == gjson.Null
-		stripCallID := shouldStripOpenAIResponsesNonPairCallID(typ) && item.Get("call_id").Exists()
+		addSummary := typ == "reasoning" && summary.Type == gjson.Null
+		stripCallID := shouldStripOpenAIResponsesNonPairCallID(typ) && callID.Exists()
 		if !stripID && !addSummary && !stripCallID {
 			items = append(items, item.Raw)
 			return true
