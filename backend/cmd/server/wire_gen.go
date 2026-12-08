@@ -505,6 +505,9 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"APIKeyLastUsedWriter", func() error {
+				return apiKeyService.StopLastUsedWriter(ctx)
+			}},
 			{"AuthCacheInvalidationSubscriber", func() error {
 				if apiKeyService != nil {
 					apiKeyService.StopAuthCacheInvalidationSubscriber()

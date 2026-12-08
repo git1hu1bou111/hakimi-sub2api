@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestAPIKeyAuthRejectsOversizedCredentialsBeforeLookup(t *testing.T) {
 		return nil, service.ErrAPIKeyNotFound
 	}}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+	svc := cleanupAPIKeyService(t, service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg))
 
 	for _, headers := range []map[string]string{
 		{"x-api-key": strings.Repeat("x", service.MaxAPIKeyCredentialBytes+1)},
@@ -72,7 +73,7 @@ func TestAPIKeyAuthLookupFailureWhenClientGoneReturns499(t *testing.T) {
 				}
 				return nil, errors.New("db unavailable")
 			}}
-			svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+			svc := cleanupAPIKeyService(t, service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg))
 
 			for _, mw := range []gin.HandlerFunc{
 				gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg)),
@@ -102,7 +103,7 @@ func TestAPIKeyAuthRejectsNonUTF8KeyAsInvalid(t *testing.T) {
 		return nil, errors.New("invalid byte sequence for encoding UTF8")
 	}}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+	svc := cleanupAPIKeyService(t, service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg))
 
 	r := gin.New()
 	r.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg)))
@@ -158,7 +159,7 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		cfg.SubscriptionMaintenance.WorkerCount = 1
 		cfg.SubscriptionMaintenance.QueueSize = 1
 
-		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+		apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 
 		past := time.Now().Add(-48 * time.Hour)
 		sub := &service.UserSubscription{
@@ -220,7 +221,7 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 
 	t.Run("standard_mode_revalidates_cas_loser_from_database", func(t *testing.T) {
 		cfg := &config.Config{RunMode: config.RunModeStandard}
-		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+		apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 
 		past := time.Now().Add(-48 * time.Hour)
 		current := time.Now()
@@ -267,7 +268,7 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 
 	t.Run("simple_mode_bypasses_quota_check", func(t *testing.T) {
 		cfg := &config.Config{RunMode: config.RunModeSimple}
-		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+		apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 		subscriptionService := service.NewSubscriptionService(nil, &stubUserSubscriptionRepo{}, nil, nil, cfg)
 		router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
 
@@ -281,7 +282,7 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 
 	t.Run("simple_mode_accepts_lowercase_bearer", func(t *testing.T) {
 		cfg := &config.Config{RunMode: config.RunModeSimple}
-		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+		apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 		subscriptionService := service.NewSubscriptionService(nil, &stubUserSubscriptionRepo{}, nil, nil, cfg)
 		router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
 
@@ -295,7 +296,7 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 
 	t.Run("standard_mode_enforces_quota_check", func(t *testing.T) {
 		cfg := &config.Config{RunMode: config.RunModeStandard}
-		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+		apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 
 		now := time.Now()
 		sub := &service.UserSubscription{
@@ -372,7 +373,7 @@ func TestAPIKeyAuthSetsGroupContext(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
 	router.GET("/t", func(c *gin.Context) {
@@ -454,7 +455,7 @@ func TestAPIKeyAuthRejectsExclusiveGroupWhenUserNoLongerAllowed(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -504,7 +505,7 @@ func TestAPIKeyAuthOverwritesInvalidContextGroup(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
 
@@ -621,7 +622,7 @@ func TestAPIKeyAuthRejectsUnavailableGroup(t *testing.T) {
 				},
 			}
 			cfg := &config.Config{RunMode: config.RunModeStandard}
-			apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+			apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 			router := gin.New()
 			var markedBusinessLimited bool
 			var businessLimitedReason string
@@ -736,7 +737,7 @@ func TestAPIKeyAuthMarksOnlyExpectedIngressRejections(t *testing.T) {
 				return nil, tt.repoErr
 			}}
 			cfg := &config.Config{RunMode: config.RunModeSimple}
-			apiKeyService := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+			apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg))
 			router := gin.New()
 			var reason IngressRejectReason
 			var rejected bool
@@ -801,7 +802,7 @@ func TestAPIKeyAuthSetsOpsFallbackKeyOnEarlyAbort(t *testing.T) {
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 
 	router := gin.New()
 	var fallback *service.APIKey
@@ -870,7 +871,7 @@ func TestAPIKeyAuthGoogleSetsOpsFallbackKeyOnEarlyAbort(t *testing.T) {
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 
 	router := gin.New()
 	var fallback *service.APIKey
@@ -976,7 +977,7 @@ func TestAPIKeyAuthIPRestrictionUsesTrustedPathWhenSwitchDisabled(t *testing.T) 
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.SetTrustForwardedIPForAPIKeyACL(false)
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies(nil))
 	var markedBusinessLimited bool
@@ -1038,7 +1039,7 @@ func TestAPIKeyAuthIPRestrictionIncludesClientIPForBlacklistDenial(t *testing.T)
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies(nil))
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
@@ -1087,7 +1088,7 @@ func TestAPIKeyAuthIPRestrictionUsesConfiguredTrustedProxy(t *testing.T) {
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.SetTrustForwardedIPForAPIKeyACL(false)
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies([]string{"9.9.9.9"}))
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
@@ -1138,7 +1139,7 @@ func TestAPIKeyAuthIPRestrictionUsesForwardedClientIPInDenialWhenTrusted(t *test
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.SetTrustForwardedIPForAPIKeyACL(false)
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies([]string{"9.9.9.9"}))
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
@@ -1195,7 +1196,7 @@ func TestAPIKeyAuthTouchesLastUsedOnSuccess(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1204,6 +1205,7 @@ func TestAPIKeyAuthTouchesLastUsedOnSuccess(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
 	require.Equal(t, apiKey.ID, touchedID)
 	require.False(t, touchedAt.IsZero(), "expected touch timestamp")
 }
@@ -1242,7 +1244,7 @@ func TestAPIKeyAuthTouchLastUsedFailureDoesNotBlock(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1251,7 +1253,8 @@ func TestAPIKeyAuthTouchLastUsedFailureDoesNotBlock(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code, "touch failure should not block request")
-	require.Equal(t, 1, touchCalls)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
+	require.Equal(t, 3, touchCalls, "failed background writes should exhaust the bounded retry budget")
 }
 
 func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
@@ -1288,7 +1291,7 @@ func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1297,6 +1300,7 @@ func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
 	require.Equal(t, 1, touchCalls)
 }
 
@@ -1350,7 +1354,7 @@ func TestAPIKeyAuthBillingInfoSkipsBillingAndSideEffects(t *testing.T) {
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	subscriptionService := service.NewSubscriptionService(nil, subscriptionRepo, nil, nil, cfg)
 	t.Cleanup(subscriptionService.Stop)
 	router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
@@ -1362,6 +1366,7 @@ func TestAPIKeyAuthBillingInfoSkipsBillingAndSideEffects(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Zero(t, subscriptionCalls)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
 	require.Zero(t, touchCalls)
 }
 
@@ -1382,7 +1387,7 @@ func TestAPIKeyAuthBillingInfoSkipsLastUsedInSimpleMode(t *testing.T) {
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1391,6 +1396,7 @@ func TestAPIKeyAuthBillingInfoSkipsLastUsedInSimpleMode(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
 	require.Zero(t, touchCalls)
 }
 
@@ -1411,7 +1417,7 @@ func TestAPIKeyAuthUsageStillTouchesLastUsed(t *testing.T) {
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1420,6 +1426,7 @@ func TestAPIKeyAuthUsageStillTouchesLastUsed(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, apiKeyService.StopLastUsedWriter(context.Background()))
 	require.Equal(t, 1, touchCalls)
 }
 
@@ -1454,7 +1461,7 @@ func TestAPIKeyAuthAllowsBalanceBelowMinimumReserve(t *testing.T) {
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
 	cfg.Billing.MinimumBalanceReserve = 0.01
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1497,7 +1504,7 @@ func TestAPIKeyAuthRejectsExhaustedBalance(t *testing.T) {
 	}
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	apiKeyService := cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg))
 	router := newAuthTestRouter(apiKeyService, nil, cfg)
 
 	w := httptest.NewRecorder()
@@ -1529,7 +1536,7 @@ func TestAPIKeyAuthOpenAIQuotaErrorFormat(t *testing.T) {
 	}}
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	router := newAuthTestRouter(service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg), nil, cfg)
+	router := newAuthTestRouter(cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)), nil, cfg)
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	req.Header.Set("x-api-key", apiKey.Key)
@@ -1571,7 +1578,7 @@ func TestAPIKeyAuthQuotaErrorKeepsLegacyFormatOutsideResponses(t *testing.T) {
 	}}
 
 	cfg := &config.Config{RunMode: config.RunModeStandard}
-	router := newAuthTestRouter(service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg), nil, cfg)
+	router := newAuthTestRouter(cleanupAPIKeyService(t, service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)), nil, cfg)
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	req.Header.Set("x-api-key", apiKey.Key)
@@ -1579,6 +1586,13 @@ func TestAPIKeyAuthQuotaErrorKeepsLegacyFormatOutsideResponses(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, w.Code)
 	requireAPIKeyAuthError(t, w, "API_KEY_QUOTA_EXHAUSTED", "API key 额度已用完")
+}
+
+// cleanupAPIKeyService owns lazy background workers for each test fixture.
+func cleanupAPIKeyService(t testing.TB, svc *service.APIKeyService) *service.APIKeyService {
+	t.Helper()
+	t.Cleanup(func() { require.NoError(t, svc.StopLastUsedWriter(context.Background())) })
+	return svc
 }
 
 func newAuthTestRouter(apiKeyService *service.APIKeyService, subscriptionService *service.SubscriptionService, cfg *config.Config) *gin.Engine {
@@ -1873,4 +1887,72 @@ func (r *stubUserSubscriptionRepo) IncrementUsage(ctx context.Context, id int64,
 
 func (r *stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) (int64, error) {
 	return 0, errors.New("not implemented")
+}
+
+func TestAPIKeyAuthSlowLastUsedWriterDoesNotBlockHTTP(t *testing.T) {
+	for _, google := range []bool{false, true} {
+		name := "standard-header"
+		if google {
+			name = "google-header"
+		}
+		t.Run(name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			gate := make(chan struct{})
+			started := make(chan struct{}, 1)
+			var release sync.Once
+			repo := &stubApiKeyRepo{
+				getByKey: func(context.Context, string) (*service.APIKey, error) {
+					return &service.APIKey{ID: 321, UserID: 7, Key: "slow-writer-key", Status: service.StatusActive,
+						User: &service.User{ID: 7, Status: service.StatusActive, Balance: 10, Concurrency: 1}}, nil
+				},
+				updateLastUsed: func(ctx context.Context, _ int64, _ time.Time) error {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-gate:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			svc := cleanupAPIKeyService(t, service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg))
+			// Release the simulated database before the service cleanup drains its writer.
+			t.Cleanup(func() { release.Do(func() { close(gate) }) })
+			router := gin.New()
+			if google {
+				router.Use(APIKeyAuthWithSubscriptionGoogle(svc, nil, cfg))
+			} else {
+				router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg)))
+			}
+			router.GET("/t", func(c *gin.Context) { c.Status(http.StatusOK) })
+			req := httptest.NewRequest(http.MethodGet, "/t", nil)
+			if google {
+				req.Header.Set("x-goog-api-key", "slow-writer-key")
+			} else {
+				req.Header.Set("x-api-key", "slow-writer-key")
+			}
+			response := httptest.NewRecorder()
+			served := make(chan struct{})
+			go func() { router.ServeHTTP(response, req); close(served) }()
+			select {
+			case <-served:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("HTTP authorization waited for the blocked metadata writer")
+			}
+			require.Equal(t, http.StatusOK, response.Code)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("metadata writer never attempted the real fixture update")
+			}
+			release.Do(func() { close(gate) })
+			require.NoError(t, svc.StopLastUsedWriter(context.Background()))
+			require.EqualValues(t, 1, svc.LastUsedWriteMetrics().Succeeded)
+			require.Zero(t, svc.LastUsedWriteMetrics().Pending)
+		})
+	}
 }

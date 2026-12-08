@@ -47,11 +47,11 @@ func FromBodyCandidates(routePath, contentType string, body []byte) []string {
 	var topLevel, session []string
 	if doc := TrimUTF8BOM(body); LooksLikeJSON(doc) {
 		// 按内容识别 JSON，不看 Content-Type：JSON handler 不校验请求头，且宽容
-		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。gjson 只读首个顶层值。
+		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。保持 gjson 的宽容扫描
+		// 语义，完整 JSON 合法性由后续校验层判定。
 		// 同步解析时复用请求字节，返回的模型名独立拥有字符串。
 		root := gjson.Parse(unsafe.String(unsafe.SliceData(doc), len(doc)))
-		topLevel = jsonModelCandidates(root)
-		session = jsonSessionModelCandidates(root)
+		topLevel, session = jsonBodyModelCandidates(root)
 	}
 	if isMultipartContentType(contentType) {
 		// multipart handler 跳过首个 boundary 之前的前导内容（可以是任意 JSON），
@@ -140,25 +140,31 @@ func jsonModelCandidates(root gjson.Result) []string {
 	return out
 }
 
-// jsonSessionModelCandidates 返回每个顶层 "session"（大小写不敏感）对象内
-// 所有键名大小写不敏感等于 "model" 的字符串值。
-func jsonSessionModelCandidates(root gjson.Result) []string {
-	var out []string
+// jsonBodyModelCandidates 在一次根对象遍历中收集顶层与 session 模型。
+// 两组候选各自保留原有出现顺序、重复和大小写变体，不改变入口优先级。
+// 返回值独立拥有字符串，避免候选模型保留整份请求体。
+func jsonBodyModelCandidates(root gjson.Result) (topLevel, session []string) {
 	root.ForEach(func(key, value gjson.Result) bool {
+		if value.Type == gjson.String && strings.EqualFold(key.String(), "model") {
+			if trimmed := strings.TrimSpace(value.String()); trimmed != "" {
+				topLevel = append(topLevel, strings.Clone(trimmed))
+			}
+			return true
+		}
 		if !strings.EqualFold(key.String(), "session") {
 			return true
 		}
 		value.ForEach(func(sessionKey, sessionValue gjson.Result) bool {
 			if sessionValue.Type == gjson.String && strings.EqualFold(sessionKey.String(), "model") {
 				if trimmed := strings.TrimSpace(sessionValue.String()); trimmed != "" {
-					out = append(out, strings.Clone(trimmed))
+					session = append(session, strings.Clone(trimmed))
 				}
 			}
 			return true
 		})
 		return true
 	})
-	return out
+	return topLevel, session
 }
 
 // sessionModelCandidates 对若干 session 字段原始值（JSON 文本）逐个提取模型候选。

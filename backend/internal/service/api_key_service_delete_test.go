@@ -317,13 +317,17 @@ func TestApiKeyService_Delete_Success(t *testing.T) {
 	}
 	cache := &apiKeyCacheStub{}
 	svc := &APIKeyService{apiKeyRepo: repo, cache: cache}
-	svc.lastUsedTouchL1.Store(int64(42), time.Now())
+	svc.lastUsedWriter = newAPIKeyLastUsedWriter(repo, defaultAPIKeyLastUsedWriterOptions())
+	t.Cleanup(func() { _ = svc.StopLastUsedWriter(context.Background()) })
+	svc.lastUsedWriter.finish(42, true, false)
 
 	err := svc.Delete(context.Background(), 42, 7) // API Key ID=42, 调用者 userID=7
 	require.NoError(t, err)
 	require.Equal(t, []int64{42}, repo.deletedIDs) // 验证正确的 API Key 被删除
 	require.Equal(t, []string{svc.authCacheKey("k")}, cache.deleteAuthKeys)
-	_, exists := svc.lastUsedTouchL1.Load(int64(42))
+	svc.lastUsedWriter.mu.Lock()
+	_, exists := svc.lastUsedWriter.cooldown[int64(42)]
+	svc.lastUsedWriter.mu.Unlock()
 	require.False(t, exists, "delete should clear touch debounce cache")
 }
 

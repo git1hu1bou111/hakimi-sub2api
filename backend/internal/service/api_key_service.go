@@ -8,7 +8,6 @@ import (
 	"html"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -313,8 +312,9 @@ type APIKeyService struct {
 	authInvalidationWG        sync.WaitGroup
 	authInvalidationConnected atomic.Bool
 	authInvalidationFailures  atomic.Uint64
-	lastUsedTouchL1           sync.Map // keyID -> nextAllowedAt(time.Time)
-	lastUsedTouchSF           singleflight.Group
+	lastUsedMu                sync.Mutex
+	lastUsedWriter            *apiKeyLastUsedWriter
+	lastUsedStopped           bool
 }
 
 type APIKeyAuthLookupMetrics struct {
@@ -965,7 +965,7 @@ func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) erro
 	// 删除成功后再清理缓存,避免"缓存已清但删除失败"的竞态。
 	// 注意:不清零创建相关计数,否则"删除后反复新建"即可绕过创建限流。
 	s.InvalidateAuthCacheByKey(ctx, key)
-	s.lastUsedTouchL1.Delete(id)
+	s.forgetLastUsed(id)
 
 	return nil
 }
@@ -995,38 +995,6 @@ func (s *APIKeyService) ValidateKey(ctx context.Context, key string) (*APIKey, *
 	}
 
 	return apiKey, user, nil
-}
-
-// TouchLastUsed 通过防抖更新 api_keys.last_used_at，减少高频写放大。
-// 该操作为尽力而为，不应阻塞主请求链路。
-func (s *APIKeyService) TouchLastUsed(ctx context.Context, keyID int64) error {
-	if keyID <= 0 {
-		return nil
-	}
-
-	now := time.Now()
-	if v, ok := s.lastUsedTouchL1.Load(keyID); ok {
-		if nextAllowedAt, ok := v.(time.Time); ok && now.Before(nextAllowedAt) {
-			return nil
-		}
-	}
-
-	_, err, _ := s.lastUsedTouchSF.Do(strconv.FormatInt(keyID, 10), func() (any, error) {
-		latest := time.Now()
-		if v, ok := s.lastUsedTouchL1.Load(keyID); ok {
-			if nextAllowedAt, ok := v.(time.Time); ok && latest.Before(nextAllowedAt) {
-				return nil, nil
-			}
-		}
-
-		if err := s.apiKeyRepo.UpdateLastUsed(ctx, keyID, latest); err != nil {
-			s.lastUsedTouchL1.Store(keyID, latest.Add(apiKeyLastUsedFailBackoff))
-			return nil, fmt.Errorf("touch api key last used: %w", err)
-		}
-		s.lastUsedTouchL1.Store(keyID, latest.Add(apiKeyLastUsedMinTouch))
-		return nil, nil
-	})
-	return err
 }
 
 // IncrementUsage 增加API Key使用次数（可选：用于统计）
