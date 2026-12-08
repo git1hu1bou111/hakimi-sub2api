@@ -834,13 +834,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				// upload is finished and semantic output has been committed. A prior
 				// failed attempt may still own an upload, so retried requests retain
 				// the usual handler-lifetime reservation.
-				service.SetResponsesBodyRelease(c, func() {
+				service.SetResponsesBodyReleaseRetryable(c, func() bool {
 					if !trySaveResponsesCyberBlock(c, apiKey.ID, sessionHashBody) {
-						return
+						return false
 					}
 					payloadHash()
 					body, sessionHashBody, forwardBody, attemptBody = nil, nil, nil, nil
 					finishResponsesInput(c.Request)
+					return true
 				})
 				defer service.SetResponsesBodyRelease(c, nil)
 			}

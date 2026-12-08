@@ -15,7 +15,7 @@ import (
 const responsesBodyReleaseKey = "openai_responses_body_release"
 
 type responsesBodyRelease struct {
-	release     func()
+	release     func() bool
 	releaseEcho func()
 	attempted   bool
 }
@@ -23,6 +23,21 @@ type responsesBodyRelease struct {
 // SetResponsesBodyRelease registers the ingress owner's synchronous release for
 // one Forward call. Paths that cannot prove upload and semantic commit never call it.
 func SetResponsesBodyRelease(c *gin.Context, release func()) {
+	if release == nil {
+		SetResponsesBodyReleaseRetryable(c, nil)
+		return
+	}
+	SetResponsesBodyReleaseRetryable(c, func() bool {
+		release()
+		return true
+	})
+}
+
+// SetResponsesBodyReleaseRetryable registers an ingress owner that may need to
+// defer release (for example while a bounded snapshot worker is busy). False
+// preserves ownership and retries at a later committed semantic event; true
+// means the owner has actually dropped its references and released its budget.
+func SetResponsesBodyReleaseRetryable(c *gin.Context, release func() bool) {
 	if release == nil {
 		value, _ := c.Get(responsesBodyReleaseKey)
 		if owner, ok := value.(*responsesBodyRelease); ok && owner.releaseEcho != nil {
@@ -125,18 +140,32 @@ func withResponsesUploadCommit(ctx context.Context, c *gin.Context, req *http.Re
 	if owner == nil || owner.release == nil {
 		return ctx
 	}
+	uploadReleased := false
+	echoPrepared := false
 	commit := func() bool {
 		if owner.release == nil {
 			return true
 		}
-		if !u.releaseIfWritten() {
-			return false
+		if !uploadReleased {
+			if !u.releaseIfWritten() {
+				return false
+			}
+			dropAttemptBody()
+			uploadReleased = true
 		}
-		dropAttemptBody()
-		releaseEcho, canRelease := keepCommittedResponsesInstructions(ctx, c)
-		owner.releaseEcho = releaseEcho
-		if canRelease {
-			owner.release()
+		if !echoPrepared {
+			releaseEcho, canRelease := keepCommittedResponsesInstructions(ctx, c)
+			// A failed detach has already returned its reservation. Retain its
+			// cleanup only for Forward exit: running it now would erase the echo
+			// needed by the stream. Once detach succeeds, never replace its owner.
+			owner.releaseEcho = releaseEcho
+			if !canRelease {
+				return false
+			}
+			echoPrepared = true
+		}
+		if !owner.release() {
+			return false
 		}
 		owner.release = nil
 		return true
