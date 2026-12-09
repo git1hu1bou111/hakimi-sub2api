@@ -1,0 +1,17 @@
+.v3-timeline-bars {
+  display: flex;
+  position: relative;
+  height: 20px;
+  width: 100%;
+  gap: 4px;
+  isolation: isolate;
+}
+
+.v3-bar-slot {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  min-width: 0;
+  height: 100%;
+  flex: 1 1 0%;
+}

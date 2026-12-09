@@ -52,6 +52,12 @@ type IntelligencePoint struct {
 	Detail    string    `json:"detail,omitempty"`
 }
 
+type IntelligenceAnswerBucket struct {
+	BucketStart time.Time `json:"bucket_start"`
+	Passed      int       `json:"passed"`
+	Failed      int       `json:"failed"`
+}
+
 type IntelligenceUptime struct {
 	Model              string              `json:"model"`
 	ReasoningEffort    string              `json:"reasoning_effort"`
@@ -66,6 +72,9 @@ type IntelligenceUptime struct {
 	WindowStart        time.Time           `json:"window_start"`
 	BucketSeconds      int                 `json:"bucket_seconds"`
 	WindowPoints       int                 `json:"window_points"`
+
+	// Nil for legacy clients; an opt-in response with zero scored answers sends [].
+	AnswerBuckets []IntelligenceAnswerBucket `json:"answer_buckets,omitzero"`
 }
 
 type IntelligenceGroup struct {
@@ -80,6 +89,7 @@ type IntelligenceRepository interface {
 	Latest(context.Context, int64) (*IntelligencePoint, error)
 	Save(context.Context, int64, IntelligencePoint) error
 	History(context.Context, []int64, time.Time, time.Time, time.Duration) (map[int64][]IntelligencePoint, error)
+	AnswerBuckets(context.Context, []int64, ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error)
 	Prune(context.Context, time.Time) error
 }
 
@@ -725,7 +735,7 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 
 // Attach uses only already-authorized matrix rows. No key, raw answer or
 // upstream error is exposed. A stale latest success never remains green.
-func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *ChannelMonitorV2Matrix, _ ChannelMonitorV2Filter) error {
+func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *ChannelMonitorV2Matrix, filter ChannelMonitorV2Filter) error {
 	if matrix == nil {
 		return nil
 	}
@@ -757,6 +767,19 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 		}
 		latest[id] = last
 	}
+	var answers map[int64][]IntelligenceAnswerBucket
+	// The passive watermark can shift the displayed 90m grid. Use its final
+	// window, but keep probe history independent of passive request coverage.
+	filter.Start, filter.End = matrix.Coverage.RequestedStart, matrix.Coverage.RequestedEnd
+	if filter.AnswerBuckets && !filter.Start.IsZero() && filter.End.After(filter.Start) && filter.Bucket > 0 {
+		answers, err = s.repo.AnswerBuckets(ctx, ids, filter)
+		if err != nil {
+			answers = nil
+			if ctx.Err() == nil {
+				slog.WarnContext(ctx, "intelligence monitor: read answer buckets failed", "error", err)
+			}
+		}
+	}
 	for i := range matrix.Items {
 		row := &matrix.Items[i]
 		if row.Platform != PlatformOpenAI || row.GroupID == nil {
@@ -771,6 +794,10 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 			TimeoutSeconds: int(IntelligenceTimeout.Seconds()), Status: "unknown", Points: history,
 			RetryMaxAttempts: 1, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()), // one attempt per account, then switch
 			WindowStart: start, BucketSeconds: int(IntelligenceInterval.Seconds()), WindowPoints: IntelligenceSlots,
+			AnswerBuckets: answers[*row.GroupID],
+		}
+		if answers != nil && view.AnswerBuckets == nil {
+			view.AnswerBuckets = []IntelligenceAnswerBucket{}
 		}
 		if last := latest[*row.GroupID]; last != nil {
 			view.CheckedAt = &last.CheckedAt

@@ -145,7 +145,10 @@ func (h *ChannelMonitorV2Handler) matrix(c *gin.Context, admin bool) {
 		response.BadRequest(c, err.Error())
 		return
 	}
-	filter.TrailingMinutes = !admin && filter.Range == "90m" && groupBy == service.ChannelMonitorV2GroupByPlatformGroup && c.Query("trailing_minutes") == "true"
+	if !admin && groupBy == service.ChannelMonitorV2GroupByPlatformGroup {
+		filter.TrailingMinutes = filter.Range == "90m" && c.Query("trailing_minutes") == "true"
+		filter.AnswerBuckets = c.Query("answer_buckets") == "true"
+	}
 	if !h.scopeFilter(c, &filter, admin) {
 		return
 	}

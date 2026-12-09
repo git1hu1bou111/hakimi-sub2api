@@ -3,16 +3,26 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
+	gocache "github.com/patrickmn/go-cache"
+	"golang.org/x/sync/semaphore"
 )
 
-type intelligenceRepository struct{ db *sql.DB }
+type intelligenceRepository struct {
+	db         *sql.DB
+	answerGate *semaphore.Weighted
+	answers    *gocache.Cache
+}
 
 func NewIntelligenceRepository(db *sql.DB) service.IntelligenceRepository {
-	return &intelligenceRepository{db: db}
+	return &intelligenceRepository{
+		db: db, answerGate: semaphore.NewWeighted(1), answers: gocache.New(15*time.Second, time.Minute),
+	}
 }
 
 func (r *intelligenceRepository) ListGroups(ctx context.Context, ids []int64) ([]service.IntelligenceGroup, error) {
@@ -120,4 +130,54 @@ func (r *intelligenceRepository) History(ctx context.Context, ids []int64, start
 		out[id] = append(out[id], p)
 	}
 	return out, rows.Err()
+}
+
+func (r *intelligenceRepository) AnswerBuckets(ctx context.Context, ids []int64, filter service.ChannelMonitorV2Filter) (map[int64][]service.IntelligenceAnswerBucket, error) {
+	// Concurrent viewers often request overlapping groups. Only query the
+	// authorized groups missing from this grid and bound the optional read.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := r.answerGate.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer r.answerGate.Release(1)
+	grid := fmt.Sprintf("%d:%d:%d:%t:", filter.Start.Unix(), filter.End.Unix(), filter.Bucket, filter.TrailingMinutes)
+	out := make(map[int64][]service.IntelligenceAnswerBucket, len(ids))
+	var missing []int64
+	for _, id := range ids {
+		if value, ok := r.answers.Get(grid + strconv.FormatInt(id, 10)); ok {
+			out[id] = value.([]service.IntelligenceAnswerBucket)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	bin := channelMonitorV2BucketExpr(filter, "checked_at")
+	rows, err := r.db.QueryContext(ctx, `SELECT group_id, `+bin+` AS bucket_start,
+		COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow')
+		FROM channel_monitor_intelligence_history
+		WHERE group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow')
+		GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start`,
+		fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds())), pq.Array(missing), filter.Start, filter.End)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var bucket service.IntelligenceAnswerBucket
+		if err := rows.Scan(&id, &bucket.BucketStart, &bucket.Passed, &bucket.Failed); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], bucket)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range missing {
+		r.answers.SetDefault(grid+strconv.FormatInt(id, 10), out[id])
+	}
+	return out, nil
 }

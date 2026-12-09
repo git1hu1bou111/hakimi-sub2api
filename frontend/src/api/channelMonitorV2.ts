@@ -191,6 +191,8 @@ export interface IntelligenceUptime {
   status: IntelligenceStatus
   checked_at?: string
   points: IntelligencePoint[]
+  /** Answer counts on the requested matrix grid; an empty list means no graded answers. */
+  answer_buckets?: Array<{ bucket_start: string; passed: number; failed: number }>
   window_start?: string
   bucket_seconds?: number
   window_points?: number
@@ -273,9 +275,9 @@ export async function getSnapshot(filter: MonitorFilter, admin = false, signal?:
   const { data } = await apiClient.get<MonitorSnapshot>(`${base(admin)}/snapshot`, requestConfig(filter, signal))
   return data
 }
-export async function getMatrix(filter: MonitorFilter, groupBy: MonitorMatrixGroupBy, admin = false, signal?: AbortSignal, trailingMinutes = false) {
+export async function getMatrix(filter: MonitorFilter, groupBy: MonitorMatrixGroupBy, admin = false, signal?: AbortSignal, trailingMinutes = false, answerBuckets = false) {
   const { data } = await apiClient.get<MonitorMatrixResponse>(`${base(admin)}/matrix`, requestConfig(filter, signal, {
-    group_by: groupBy, ...(trailingMinutes ? { trailing_minutes: true } : {}),
+    group_by: groupBy, ...(trailingMinutes ? { trailing_minutes: true } : {}), ...(answerBuckets ? { answer_buckets: true } : {}),
   }))
   return data
 }

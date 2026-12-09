@@ -218,24 +218,6 @@ const tooltipStyle = computed(() => ({
   animation: v3-soft-glass-rise 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.v3-timeline-bars {
-	display: flex;
-	position: relative;
-	height: 20px;
-	width: 100%;
-	gap: 4px;
-	isolation: isolate;
-}
-
-.v3-bar-slot {
-	position: relative;
-	display: flex;
-	align-items: flex-end;
-	min-width: 0;
-	height: 100%;
-	flex: 1 1 0%;
-}
-
 .v3-bar-hitbox {
 	position: relative;
 	display: flex;
@@ -351,3 +333,4 @@ const tooltipStyle = computed(() => ({
   }
 }
 </style>
+<style scoped src="./timelineSlots.css"></style>

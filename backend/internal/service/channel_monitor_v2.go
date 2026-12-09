@@ -91,6 +91,7 @@ type ChannelMonitorV2Filter struct {
 	End             time.Time
 	Bucket          time.Duration
 	TrailingMinutes bool // V3 90m matrix: group minute facts into slots ending after each five-minute label.
+	AnswerBuckets   bool // Include scored group probes on the selected matrix timeline.
 }
 
 type ChannelMonitorV2Metric struct {

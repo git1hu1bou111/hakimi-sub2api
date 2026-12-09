@@ -32,16 +32,18 @@ func (s *channelMonitorV2MatrixCapture) GetMatrix(_ context.Context, filter serv
 	return &service.ChannelMonitorV2Matrix{}, nil
 }
 
-func TestChannelMonitorV2TrailingMinutesOptInIsScopedToPublic90mGroupMatrix(t *testing.T) {
+func TestChannelMonitorV2MatrixOptionsAreScopedToPublicGroupRows(t *testing.T) {
 	for _, test := range []struct {
-		query           string
-		admin, expected bool
+		query                    string
+		admin, trailing, answers bool
 	}{
-		{"range=90m&group_by=platform_group&trailing_minutes=true", false, true},
-		{"range=90m&group_by=platform_group", false, false},
-		{"range=24h&group_by=platform_group&trailing_minutes=true", false, false},
-		{"range=90m&group_by=platform&trailing_minutes=true", false, false},
-		{"range=90m&group_by=platform_group&trailing_minutes=true", true, false},
+		{"range=90m&group_by=platform_group&trailing_minutes=true", false, true, false},
+		{"range=90m&group_by=platform_group", false, false, false},
+		{"range=90m&group_by=platform_group&answer_buckets=true", false, false, true},
+		{"range=90m&group_by=platform_group&trailing_minutes=true&answer_buckets=true", false, true, true},
+		{"range=24h&group_by=platform_group&trailing_minutes=true&answer_buckets=true", false, false, true},
+		{"range=90m&group_by=platform&trailing_minutes=true&answer_buckets=true", false, false, false},
+		{"range=90m&group_by=platform_group&trailing_minutes=true&answer_buckets=true", true, false, false},
 	} {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
@@ -51,7 +53,8 @@ func TestChannelMonitorV2TrailingMinutesOptInIsScopedToPublic90mGroupMatrix(t *t
 		h := &ChannelMonitorV2Handler{service: service.NewChannelMonitorV2Service(repo), apiKeyService: &channelMonitorV2GroupAuthorizerStub{}}
 		h.matrix(c, test.admin)
 		require.Equal(t, http.StatusOK, recorder.Code, test.query)
-		require.Equal(t, test.expected, repo.filter.TrailingMinutes, test.query)
+		require.Equal(t, test.trailing, repo.filter.TrailingMinutes, test.query)
+		require.Equal(t, test.answers, repo.filter.AnswerBuckets, test.query)
 	}
 }
 

@@ -75,7 +75,6 @@
               :countdown-seconds="countdownSeconds"
               :timeline-window="matrix.timeline"
               :recent-speed-bucket="recentSpeedBuckets.get(groupRowKey(row))"
-              :coverage="matrix.timeline.trailing ? snapshot?.coverage : matrix.coverage"
             />
           </div>
         </section>
@@ -210,7 +209,7 @@ async function reload(silent = true) {
   try {
     const main = Promise.all([
       api.getSnapshot(requestedFilter, false, request.signal),
-      api.getMatrix(requestedFilter, 'platform_group', false, request.signal, requestedFilter.range === '90m'),
+      api.getMatrix(requestedFilter, 'platform_group', false, request.signal, requestedFilter.range === '90m', true),
     ])
     const recent = requestedFilter.range === '90m' ? undefined : api.getMatrix(
       { ...requestedFilter, range: '90m' }, 'platform_group', false, request.signal, true,

@@ -24,6 +24,14 @@ describe('channel monitor V2 query serialization', () => {
     expect(get).toHaveBeenCalledWith('/channel-monitor-v2/matrix', expect.objectContaining({
       params: expect.objectContaining({ range: '90m', group_by: 'platform_group', trailing_minutes: true }),
     }))
+    expect(get.mock.calls[0][1]?.params).not.toHaveProperty('answer_buckets')
+  })
+
+  it('requests answer counts for the displayed matrix independently of trailing minutes', async () => {
+    const get = vi.spyOn(apiClient, 'get').mockResolvedValue({ data: { items: [] } })
+    await getMatrix({ range: '7d', platforms: [], groupIds: [], models: [] }, 'platform_group', false, undefined, false, true)
+    expect(get.mock.calls[0][1]?.params).toMatchObject({ range: '7d', group_by: 'platform_group', answer_buckets: true })
+    expect(get.mock.calls[0][1]?.params).not.toHaveProperty('trailing_minutes')
   })
 
   it('sends the matrix grouping with the shared filters', async () => {

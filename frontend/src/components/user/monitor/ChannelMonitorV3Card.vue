@@ -43,7 +43,7 @@
       :window="timelineWindow"
       :cache-rate-display-cap="row.cache_rate_display_cap"
     />
-    <IntelligenceUptime v-if="row.platform === 'openai'" :uptime="row.intelligence" :coverage="coverage" />
+    <ChannelMonitorV3Intelligence v-if="row.platform === 'openai'" :uptime="row.intelligence" :window="timelineWindow" />
   </article>
 </template>
 
@@ -51,13 +51,13 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { MonitorStatus } from '@/api/admin/channelMonitor'
-import type { MonitorMatrixBucket, MonitorMatrixRow, MonitorCoverage } from '@/api/channelMonitorV2'
+import type { MonitorMatrixBucket, MonitorMatrixRow } from '@/api/channelMonitorV2'
 import { availabilityTextClass, cacheRateForDisplay, formatMonitorPercent, formatStreamingAvgTtft, formatStreamingOutputTps } from '@/features/channel-monitor-v2/monitorFormat'
 import { providerGradient, useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 import ProviderIcon from './ProviderIcon.vue'
 import ChannelMonitorV3Timeline from './ChannelMonitorV3Timeline.vue'
 import { latestPassiveBucket, minuteMs, type PassiveTimelineWindow } from './passiveTimeline'
-import IntelligenceUptime from './IntelligenceUptime.vue'
+import ChannelMonitorV3Intelligence from './ChannelMonitorV3Intelligence.vue'
 
 const props = defineProps<{
   row: MonitorMatrixRow
@@ -65,7 +65,6 @@ const props = defineProps<{
   timelineWindow: PassiveTimelineWindow
   recentSpeedBucket?: MonitorMatrixBucket
   userRateMultiplier?: number | null
-  coverage?: MonitorCoverage
 }>()
 const { t, locale } = useI18n()
 const { statusLabel, statusBadgeClass, providerLabel, providerBadgeClass } = useChannelMonitorFormat()

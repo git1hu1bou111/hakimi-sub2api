@@ -2,10 +2,13 @@ package repository
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,4 +30,47 @@ func TestIntelligenceHistoryProjectsOnlyPublicFailureReasons(t *testing.T) {
 	require.Equal(t, "timeout", rows[4][0].Detail)
 	require.Empty(t, rows[4][1].Detail)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestIntelligenceAnswerBucketsCountScoredResultsOnMatrixGrid(t *testing.T) {
+	for _, test := range []struct {
+		name, origin string
+		bucket       time.Duration
+		trailing     bool
+	}{
+		{"trailing", "1970-01-01 00:01:00+00", 5 * time.Minute, true},
+		{"daily", "1970-01-01 00:00:00+00", 24 * time.Hour, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			start := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+			if test.trailing {
+				start = start.Add(time.Minute)
+			}
+			filter := service.ChannelMonitorV2Filter{Start: start, End: start.Add(18 * test.bucket), Bucket: test.bucket, TrailingMinutes: test.trailing}
+			query := "SELECT group_id, date_bin($1::interval,checked_at,TIMESTAMPTZ '" + test.origin + "') AS bucket_start, " +
+				"COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow') FROM channel_monitor_intelligence_history " +
+				"WHERE group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow') " +
+				"GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start"
+			mock.ExpectQuery(regexp.QuoteMeta(query)).
+				WithArgs(fmt.Sprintf("%d seconds", int(test.bucket.Seconds())), "{4,5}", start, filter.End).
+				WillReturnRows(sqlmock.NewRows([]string{"group_id", "bucket_start", "passed", "failed"}).
+					AddRow(4, start, 3, 1).AddRow(4, start.Add(2*test.bucket), 0, 2))
+			repo := NewIntelligenceRepository(db)
+			result, err := repo.AnswerBuckets(context.Background(), []int64{4, 5}, filter)
+			require.NoError(t, err)
+			require.Equal(t, []service.IntelligenceAnswerBucket{
+				{BucketStart: start, Passed: 3, Failed: 1}, {BucketStart: start.Add(2 * test.bucket), Failed: 2},
+			}, result[4])
+			require.Empty(t, result[5])
+			// A second viewer can reuse an empty group without inheriting group 4.
+			other, err := repo.AnswerBuckets(context.Background(), []int64{5}, filter)
+			require.NoError(t, err)
+			require.Empty(t, other[5])
+			require.NotContains(t, other, int64(4))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

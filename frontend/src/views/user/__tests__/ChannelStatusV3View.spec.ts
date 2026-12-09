@@ -117,7 +117,7 @@ describe('Channel status platform sections', () => {
       expect(section.get('.grid.grid-cols-1').classes()).toEqual(expect.arrayContaining(['md:grid-cols-2', 'xl:grid-cols-3', '2xl:grid-cols-4']))
       expect(section.attributes('aria-labelledby')).toBe(section.get('h2').attributes('id'))
     }
-    expect(api.getMatrix).toHaveBeenCalledWith(expect.anything(), 'platform_group', false, expect.any(AbortSignal), true)
+    expect(api.getMatrix).toHaveBeenCalledWith(expect.anything(), 'platform_group', false, expect.any(AbortSignal), true, true)
   })
 
   it('retains other and unknown platforms once without creating empty sections', async () => {
@@ -141,7 +141,7 @@ describe('Channel status platform sections', () => {
     expect(items.map(r => r.group_id)).toEqual([9, undefined, 0, -1, 1])
   })
 
-  it('preserves intelligence data, coverage, countdown and user rates on the cards', async () => {
+  it('passes intelligence data, timeline, countdown and user rates to the cards', async () => {
     const openai = row('openai', 52)
     openai.intelligence = {
       model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60,
@@ -155,7 +155,7 @@ describe('Channel status platform sections', () => {
     const card = view.get('[data-platform="openai"]').getComponent(ChannelMonitorV3Card)
     expect(card.props('row')).toEqual(openai)
     expect(card.props()).toMatchObject({
-      coverage, countdownSeconds: 60, userRateMultiplier: 1.5,
+      countdownSeconds: 60, userRateMultiplier: 1.5,
       timelineWindow: { start: Date.parse(trailingCoverage.requested_start), length: 18, step: 300_000 },
     })
     expect(view.get('[data-platform="anthropic"]').getComponent(ChannelMonitorV3Card).props('row').intelligence).toBeUndefined()
@@ -230,7 +230,7 @@ describe('Channel status platform sections', () => {
   it.each([
     ['24h', 3600, 24], ['7d', 43200, 14], ['30d', 86400, 30],
   ] as const)('changes the timeline to %s only after its matrix arrives', async (range, step, length) => {
-    const channel = row('anthropic', 7)
+    const channel = row('openai', 7)
     vi.mocked(api.getMatrix).mockResolvedValueOnce(response([channel]))
     const view = render(false)
     await flushPromises()
@@ -240,7 +240,7 @@ describe('Channel status platform sections', () => {
       .mockReturnValueOnce(new Promise(resolve => { finishRecent = resolve }))
     const button = view.findAll('button').find(item => item.text() === `channelMonitorV3.ranges.${range}`)!
     await button.trigger('click')
-    expect(view.findAll('.v3-bar-slot')).toHaveLength(18)
+    expect(view.findAll('.v3-timeline-bars').map(track => track.findAll('.v3-bar-slot').length)).toEqual([18, 18])
     const start = Date.parse(coverage.requested_start)
     const second = new Date(start + step * 1000).toISOString()
     finishMatrix({
@@ -250,7 +250,8 @@ describe('Channel status platform sections', () => {
     await flushPromises()
     const slots = view.findAll('.v3-bar-hitbox')
     expect(slots).toHaveLength(length)
-    expect(api.getMatrix).toHaveBeenCalledWith(expect.objectContaining({ range }), 'platform_group', false, expect.any(AbortSignal), false)
+    expect(view.findAll('.v3-timeline-bars').map(track => track.findAll('.v3-bar-slot').length)).toEqual([length, length])
+    expect(api.getMatrix).toHaveBeenCalledWith(expect.objectContaining({ range }), 'platform_group', false, expect.any(AbortSignal), false, true)
     expect(api.getMatrix).toHaveBeenLastCalledWith(expect.objectContaining({ range: '90m' }), 'platform_group', false, expect.any(AbortSignal), true)
     expect(slots[1].attributes('aria-label')).toContain('可用率')
     expect(slots[1].attributes('aria-label')).toContain('首字 P50')

@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -91,11 +92,14 @@ func TestIntelligenceTimeoutAndRedirect(t *testing.T) {
 
 type intelligenceReadStub struct {
 	IntelligenceRepository
-	ids    []int64
-	latest *IntelligencePoint
-	start  time.Time
-	end    time.Time
-	bucket time.Duration
+	ids          []int64
+	latest       *IntelligencePoint
+	start        time.Time
+	end          time.Time
+	bucket       time.Duration
+	answerIDs    []int64
+	answerFilter ChannelMonitorV2Filter
+	answerErr    error
 }
 
 func (r *intelligenceReadStub) History(_ context.Context, ids []int64, start, end time.Time, bucket time.Duration) (map[int64][]IntelligencePoint, error) {
@@ -106,6 +110,14 @@ func (r *intelligenceReadStub) History(_ context.Context, ids []int64, start, en
 func (r *intelligenceReadStub) Latest(context.Context, int64) (*IntelligencePoint, error) {
 	return r.latest, nil
 }
+func (r *intelligenceReadStub) AnswerBuckets(_ context.Context, ids []int64, filter ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error) {
+	r.answerIDs, r.answerFilter = ids, filter
+	if r.answerErr != nil {
+		return nil, r.answerErr
+	}
+	return map[int64][]IntelligenceAnswerBucket{7: {{BucketStart: filter.Start, Passed: 3, Failed: 1}}}, nil
+}
+
 func TestIntelligenceAttachOnlyAuthorizedOpenAI(t *testing.T) {
 	id1, id2 := int64(7), int64(8)
 	repo := &intelligenceReadStub{latest: &IntelligencePoint{CheckedAt: time.Now(), Status: "green"}}
@@ -116,6 +128,10 @@ func TestIntelligenceAttachOnlyAuthorizedOpenAI(t *testing.T) {
 	}}
 	require.NoError(t, svc.Attach(context.Background(), matrix, ChannelMonitorV2Filter{Bucket: 5 * time.Minute}))
 	require.Equal(t, []int64{7}, repo.ids)
+	require.Nil(t, repo.answerIDs)
+	legacy, err := json.Marshal(matrix.Items[0].Intelligence)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacy), `"answer_buckets"`)
 	require.Equal(t, "green", matrix.Items[0].Intelligence.Status)
 	require.Equal(t, "yellow", matrix.Items[0].Intelligence.Points[0].Status)
 	require.Equal(t, time.Minute, repo.bucket)
@@ -128,6 +144,43 @@ func TestIntelligenceAttachOnlyAuthorizedOpenAI(t *testing.T) {
 	repo.latest.CheckedAt = time.Now().Add(-5 * time.Minute)
 	require.NoError(t, svc.Attach(context.Background(), matrix, ChannelMonitorV2Filter{Bucket: 5 * time.Minute}))
 	require.Equal(t, "stale", matrix.Items[0].Intelligence.Status)
+}
+
+func TestIntelligenceAnswerBucketsUseDisplayedGroupWindow(t *testing.T) {
+	const bucket = 5 * time.Minute
+	id, other, empty := int64(7), int64(8), int64(9)
+	start := time.Date(2026, 11, 25, 1, 26, 0, 0, time.UTC)
+	coverage := ChannelMonitorV2Coverage{RequestedStart: start, RequestedEnd: start.Add(90 * time.Minute), DataThrough: start.Add(87 * time.Minute)}
+	matrix := &ChannelMonitorV2Matrix{Coverage: coverage, Items: []ChannelMonitorV2MatrixRow{
+		{Platform: PlatformOpenAI, GroupID: &id}, {Platform: PlatformAnthropic, GroupID: &other},
+		{Platform: PlatformOpenAI, GroupID: &empty},
+	}}
+	repo := &intelligenceReadStub{latest: &IntelligencePoint{CheckedAt: time.Now(), Status: "red"}}
+	svc := NewChannelMonitorIntelligence(repo, nil, nil, nil, nil, "")
+	defer svc.Stop()
+	filter := ChannelMonitorV2Filter{AnswerBuckets: true, TrailingMinutes: true, Bucket: bucket, Start: start.Add(4 * time.Minute), End: start.Add(94 * time.Minute)}
+	require.NoError(t, svc.Attach(context.Background(), matrix, filter))
+	require.Equal(t, []int64{id, empty}, repo.answerIDs)
+	require.Equal(t, coverage.RequestedStart, repo.answerFilter.Start)
+	require.Equal(t, coverage.RequestedEnd, repo.answerFilter.End)
+	require.True(t, repo.answerFilter.TrailingMinutes)
+	require.Equal(t, bucket, repo.answerFilter.Bucket)
+	require.Equal(t, []IntelligenceAnswerBucket{{BucketStart: start, Passed: 3, Failed: 1}}, matrix.Items[0].Intelligence.AnswerBuckets)
+	require.Equal(t, "red", matrix.Items[0].Intelligence.Status)
+	require.Equal(t, "yellow", matrix.Items[0].Intelligence.Points[0].Status)
+	require.Nil(t, matrix.Items[1].Intelligence)
+	require.Empty(t, matrix.Items[2].Intelligence.AnswerBuckets)
+	withoutAnswers, err := json.Marshal(matrix.Items[2].Intelligence)
+	require.NoError(t, err)
+	require.Contains(t, string(withoutAnswers), `"answer_buckets":[]`)
+
+	repo.answerErr = errors.New("unavailable")
+	require.NoError(t, svc.Attach(context.Background(), matrix, filter))
+	degraded, err := json.Marshal(matrix.Items[0].Intelligence)
+	require.NoError(t, err)
+	require.NotContains(t, string(degraded), `"answer_buckets"`)
+	require.Equal(t, "red", matrix.Items[0].Intelligence.Status)
+	require.NotEmpty(t, matrix.Items[0].Intelligence.Points)
 }
 
 func TestIntelligenceMinuteCadence(t *testing.T) {

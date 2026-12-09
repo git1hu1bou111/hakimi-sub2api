@@ -2,6 +2,7 @@ import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import IntelligenceUptime from '../IntelligenceUptime.vue'
 import ChannelMonitorV3Card from '../ChannelMonitorV3Card.vue'
+import ChannelMonitorV3Intelligence from '../ChannelMonitorV3Intelligence.vue'
 import { passiveTimelineWindow } from '../passiveTimeline'
 import type { IntelligencePoint, IntelligenceUptime as Uptime, MonitorMatrixRow } from '@/api/channelMonitorV2'
 
@@ -108,11 +109,11 @@ describe('Intelligence uptime', () => {
     expect(bars[59].attributes('title')).toContain('intelligence.noRecord')
   })
 
-  it.each(['openai', 'anthropic', 'grok', 'gemini'])('only adds the independent group timeline to OpenAI cards (%s)', platform => {
+  it.each(['openai', 'anthropic', 'grok', 'gemini'])('only adds the aligned answer timeline to OpenAI cards (%s)', platform => {
     const row = { platform, group_id: 7, group_name: 'Example', metrics: { cache_rate: 0, error_rate: 0, ttft: { p50_ms: null } }, health: { overall: 'unknown' }, buckets: [] } as unknown as MonitorMatrixRow
     const wrapper = mount(ChannelMonitorV3Card, { props: { row, countdownSeconds: 60, timelineWindow: passiveTimelineWindow('90m', undefined, Date.now()) },
       global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } } })
-    expect(wrapper.findComponent(IntelligenceUptime).exists()).toBe(platform === 'openai')
-    if (platform === 'openai') expect(wrapper.getComponent(IntelligenceUptime).findAll('[role="img"]')).toHaveLength(60)
+    expect(wrapper.findComponent(ChannelMonitorV3Intelligence).exists()).toBe(platform === 'openai')
+    if (platform === 'openai') expect(wrapper.getComponent(ChannelMonitorV3Intelligence).findAll('[role="img"]')).toHaveLength(18)
   })
 })
