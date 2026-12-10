@@ -40,7 +40,10 @@
             :expandable-actions="false"
           >
             <template #cell-name="{ row }">
-              <span class="font-medium text-gray-900 dark:text-white">账号 {{ row.no }}</span>
+              <button type="button" data-test="ccmax-account-details-trigger" aria-haspopup="dialog"
+                :aria-label="`查看账号 ${row.no} 详情`"
+                class="min-h-11 rounded px-1 text-left font-medium text-primary-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 dark:text-primary-300"
+                @click.stop="openAccountDetails(row)">账号 {{ row.no }}</button>
             </template>
             <template #cell-no="{ value }">
               <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
@@ -136,6 +139,7 @@
         </div>
       </template>
     </div>
+    <CCMAXAccountDetailDialog :account="selectedAccount" :sampled-at="selectedSampledAt" @close="selectedAccount = null" />
   </AppLayout>
 </template>
 
@@ -153,7 +157,8 @@ import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
 import Toggle from '@/components/common/Toggle.vue'
-import type { AccountType, AccountPlatform } from '@/types'
+import CCMAXAccountDetailDialog from '@/components/account/CCMAXAccountDetailDialog.vue'
+import type { CCMAXTraceAccount as AccountRow } from '@/types/ccmaxTrace'
 import api from '@/api/client'
 
 type Tab = 'accounts' | 'recent' | 'lookup'
@@ -163,11 +168,6 @@ const usageWindows = [
   { key: 'usage_7d', label: '7d', reset: 'reset_7d_at', color: 'emerald' },
   { key: 'fable_usage', label: 'F', reset: 'reset_fable_at', color: 'amber' }
 ] as const
-type AccountRow = {
-  no: number; status: string; enabled?: boolean; created_at?: string
-  platform?: AccountPlatform; type?: AccountType; plan?: string
-} & Record<typeof usageWindows[number]['key'], number | null>
-  & Partial<Record<typeof usageWindows[number]['reset'], string>>
 const hasUsage = (row: AccountRow) => usageWindows.some(window => typeof row[window.key] === 'number')
 const accountColumns: Column[] = [
   { key: 'name', label: '名称', class: 'min-w-48' },
@@ -201,9 +201,16 @@ type SyncStatus = {
   state: 'pending' | 'syncing' | 'ready' | 'stale'; synced_at: string | null
   realtime?: boolean; latest_polled_at?: string; latest_record_at?: string
   history_synced_at?: string; history_state?: 'pending' | 'syncing' | 'ready' | 'stale'
+  accounts_synced_at?: string
 }
 const items = ref<(AccountRow | RecordRow)[]>([]), loading = ref(false), error = ref('')
 const sync = ref<SyncStatus>()
+const selectedAccount = ref<AccountRow | null>(null)
+const selectedSampledAt = ref<string>()
+function openAccountDetails(row: AccountRow) {
+  selectedAccount.value = { ...row }
+  selectedSampledAt.value = sync.value?.accounts_synced_at
+}
 const refreshing = ref(false)
 const page = ref(1), total = ref(0), size = 30
 const pages = computed(() => Math.max(1, Math.ceil(total.value / size)))

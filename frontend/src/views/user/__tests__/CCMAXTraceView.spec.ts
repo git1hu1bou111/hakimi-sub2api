@@ -47,6 +47,63 @@ describe('CCMAX trace accounts', () => {
     replace.mockResolvedValue(undefined)
   })
 
+  it('opens the account details without another API request or a usage-record entry', async () => {
+    get.mockResolvedValue({ data: { items: [{ ...account, no: 842, plan: 'Claude Ultra 20x' }], total: 1,
+      sync: { state: 'ready', accounts_synced_at: '2026-12-10T15:22:00Z' } } })
+    const wrapper = mount(CCMAXTraceView, { attachTo: document.body })
+    try {
+      await flushPromises()
+      const trigger = wrapper.get('[data-test="ccmax-account-details-trigger"]')
+      ;(trigger.element as HTMLElement).focus()
+      await trigger.trigger('click')
+      await flushPromises()
+      const dialog = document.querySelector('[role="dialog"]')!
+      expect(dialog).not.toBeNull()
+      expect(dialog.textContent).toContain('账号 842')
+      expect(dialog.textContent).toContain('已隐藏')
+      expect(dialog.textContent).toContain('Claude Ultra 20x')
+      expect(dialog.textContent).toContain('2026/12/10 23:22:00')
+      expect(dialog.textContent).toContain('30%')
+      expect(dialog.textContent).toContain('重置时间未提供')
+      expect(dialog.textContent).not.toContain('fixture-private')
+      expect(dialog.textContent).not.toContain('OAuth')
+      expect(dialog.textContent).not.toContain('查看此账号使用记录')
+      expect(dialog.querySelectorAll('input,select,textarea,[contenteditable=true]')).toHaveLength(0)
+      expect(dialog.querySelectorAll('button')).toHaveLength(1)
+      const close = dialog.querySelector('button')!
+      expect(document.activeElement).toBe(close)
+      close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+      expect(document.activeElement).toBe(close)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+      expect(document.activeElement).toBe(trigger.element)
+      expect(get).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('shows zero usage and missing metadata honestly, and closes using the shared close button', async () => {
+    get.mockResolvedValue({ data: { items: [{ ...account, usage_5h: 0, usage_7d: null, fable_usage: 1.2,
+      platform: undefined, plan: undefined, created_at: undefined, reset_5h_at: '2020-01-01T00:00:00Z' }], total: 1 } })
+    const wrapper = mount(CCMAXTraceView, { attachTo: document.body })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-test="ccmax-account-details-trigger"]').trigger('click')
+      await flushPromises()
+      const dialog = document.querySelector('[role="dialog"]')!
+      expect(dialog.textContent).toContain('0%')
+      expect(dialog.textContent).toContain('120%')
+      expect(dialog.textContent).toContain('采样时间 未提供')
+      expect(dialog.textContent).toContain('已到重置时间，等待下次采样')
+      expect(dialog.querySelectorAll('[role="progressbar"]')[0].getAttribute('aria-valuenow')).toBe('0')
+      expect(dialog.querySelectorAll('[role="progressbar"]')[1].getAttribute('aria-valuenow')).toBeNull()
+      expect(dialog.querySelectorAll('[role="progressbar"]')[2].getAttribute('aria-valuenow')).toBe('100')
+      ;(dialog.querySelector('button') as HTMLButtonElement).click()
+      await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+      expect(get).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
   it('renders the original layout and table without actions, selection, editing, or private fields', async () => {
     const wrapper = mount(CCMAXTraceView)
     await flushPromises()
@@ -69,7 +126,9 @@ describe('CCMAX trace accounts', () => {
     expect(toggle.emitted('update:modelValue')).toBeUndefined()
     expect(table.findAllComponents(UsageProgressBar).map(bar => bar.props('label'))).toEqual(['5h', '7d'])
     expect(table.findAllComponents(UsageProgressBar)[1].props('resetsAt')).toBe(account.reset_7d_at)
-    expect(table.findAll('button, input, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('input, select, textarea, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('button')).toHaveLength(1)
+    expect(table.get('button').attributes('aria-haspopup')).toBe('dialog')
     expect(table.text()).toContain('#42')
     expect(table.text()).toContain('Claude Ultra')
     expect(table.text()).toContain('82%')
@@ -95,7 +154,9 @@ describe('CCMAX trace accounts', () => {
     expect(toggle.props('readOnly')).toBe(true)
     await toggle.trigger('click')
     expect(toggle.emitted('update:modelValue')).toBeUndefined()
-    expect(table.findAll('button, input, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('input, select, textarea, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('button')).toHaveLength(1)
+    expect(table.get('button').attributes('aria-haspopup')).toBe('dialog')
     expect(get).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
@@ -129,7 +190,9 @@ describe('CCMAX trace accounts', () => {
     expect(table.text()).toContain('#42')
     expect(table.text()).toContain('82%')
     expect(table.text()).not.toContain('fixture-private')
-    expect(table.findAll('button, input, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('input, select, textarea, [contenteditable=true]')).toHaveLength(0)
+    expect(table.findAll('button')).toHaveLength(1)
+    expect(table.get('button').attributes('aria-haspopup')).toBe('dialog')
     wrapper.unmount()
   })
 

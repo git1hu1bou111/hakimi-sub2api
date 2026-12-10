@@ -13,14 +13,15 @@ import (
 )
 
 type ccmaxSyncStatus struct {
-	SyncedAt        *time.Time `json:"synced_at"`
-	State           string     `json:"state"`
-	Realtime        bool       `json:"realtime"`
-	LatestPolledAt  *time.Time `json:"latest_polled_at,omitempty"`
-	LatestRecordAt  *time.Time `json:"latest_record_at,omitempty"`
-	HistorySyncedAt *time.Time `json:"history_synced_at,omitempty"`
-	HistoryState    string     `json:"history_state,omitempty"`
-	HistoryOffset   int64      `json:"history_offset,omitempty"`
+	SyncedAt         *time.Time `json:"synced_at"`
+	State            string     `json:"state"`
+	Realtime         bool       `json:"realtime"`
+	LatestPolledAt   *time.Time `json:"latest_polled_at,omitempty"`
+	LatestRecordAt   *time.Time `json:"latest_record_at,omitempty"`
+	AccountsSyncedAt *time.Time `json:"accounts_synced_at,omitempty"`
+	HistorySyncedAt  *time.Time `json:"history_synced_at,omitempty"`
+	HistoryState     string     `json:"history_state,omitempty"`
+	HistoryOffset    int64      `json:"history_offset,omitempty"`
 }
 
 func traceSnapshot(ctx context.Context, tx *sql.Tx, now time.Time) ([]traceAccount, ccmaxSyncStatus, error) {
@@ -28,11 +29,12 @@ func traceSnapshot(ctx context.Context, tx *sql.Tx, now time.Time) ([]traceAccou
 	var started, synced, failed sql.NullTime
 	var liveID sql.NullInt64
 	var polled, newest, liveFailed, historyStarted, historySynced, historyFailed sql.NullTime
+	var accountsSynced sql.NullTime
 	var historyOffset sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT s.accounts, s.started_at, s.synced_at, s.failed_at, l.id,
- l.latest_polled_at,l.latest_record_at,l.latest_failed_at,l.history_started_at,l.history_synced_at,l.history_failed_at,l.history_offset
+ l.latest_polled_at,l.latest_record_at,l.latest_failed_at,l.history_started_at,l.history_synced_at,l.history_failed_at,l.history_offset,l.accounts_synced_at
  FROM ccmax_trace_snapshot s LEFT JOIN ccmax_trace_sync_state l ON l.id=s.id WHERE s.id=1`).
-		Scan(&accounts, &started, &synced, &failed, &liveID, &polled, &newest, &liveFailed, &historyStarted, &historySynced, &historyFailed, &historyOffset)
+		Scan(&accounts, &started, &synced, &failed, &liveID, &polled, &newest, &liveFailed, &historyStarted, &historySynced, &historyFailed, &historyOffset, &accountsSynced)
 	status := ccmaxSyncStatus{State: "pending"}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, status, nil
@@ -58,6 +60,9 @@ func traceSnapshot(ctx context.Context, tx *sql.Tx, now time.Time) ([]traceAccou
 		status.State = "stale"
 	}
 	if liveID.Valid {
+		if accountsSynced.Valid {
+			status.AccountsSyncedAt = &accountsSynced.Time
+		}
 		status.Realtime = true
 		status.State = ccmaxFreshness(now, polled, liveFailed)
 		if polled.Valid {
