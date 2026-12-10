@@ -128,11 +128,7 @@ func syncCCMAXSource(ctx context.Context, conn *sql.Conn) error {
 		return errTraceSource
 	}
 	for i := range pool.Accounts {
-		switch pool.Accounts[i].Status {
-		case "active", "off", "paused", "failed":
-		default:
-			pool.Accounts[i].Status = "unknown"
-		}
+		pool.Accounts[i] = sanitizeTraceAccount(pool.Accounts[i])
 	}
 	accountData, e := json.Marshal(pool.Accounts)
 	if e != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -152,6 +153,7 @@ func (idx *ccmaxIndex) query(ctx context.Context, mode string, admin bool, user 
 		}
 		filtered := []traceAccount{}
 		for _, a := range pool {
+			a = sanitizeTraceAccount(a)
 			if (!admin && !owned[a.No]) || (status != "" && status != a.Status) {
 				continue
 			}
@@ -160,6 +162,7 @@ func (idx *ccmaxIndex) query(ctx context.Context, mode string, admin bool, user 
 			}
 			filtered = append(filtered, a)
 		}
+		sortTraceAccounts(filtered)
 		result.Items, result.Total = tracePage(filtered, page, size), len(filtered)
 		return result, tx.Commit()
 	}
@@ -194,4 +197,20 @@ func (idx *ccmaxIndex) query(ctx context.Context, mode string, admin bool, user 
 	}
 	result.Items = items
 	return result, tx.Commit()
+}
+
+func sortTraceAccounts(accounts []traceAccount) {
+	rank := map[string]int{"active": 0, "paused": 1, "off": 2, "failed": 3, "unknown": 4}
+	slices.SortStableFunc(accounts, func(a, b traceAccount) int {
+		if delta := rank[a.Status] - rank[b.Status]; delta != 0 {
+			return delta
+		}
+		if a.No > b.No {
+			return -1
+		}
+		if a.No < b.No {
+			return 1
+		}
+		return 0
+	})
 }

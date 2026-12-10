@@ -77,6 +77,31 @@ func TestCCMAXSQLBindsScopeAndFilters(t *testing.T) {
 	}
 }
 
+func TestCCMAXAccountMetadataAndOrdering(t *testing.T) {
+	on := true
+	source := traceAccount{
+		No: 12, Status: "active", Enabled: &on, Plan: "Pro", Platform: "not-a-provider",
+		Type:      "unexpected-login-credential",
+		CreatedAt: "2026-12-10 17:44:10", Reset7dAt: "2026-12-17 17:44:10",
+		ResetFableAt: "not a date",
+	}
+	a := sanitizeTraceAccount(source)
+	if a.Plan != "Claude Pro" || a.Platform != "anthropic" || a.Type != "" ||
+		a.CreatedAt != "2026-12-10T09:44:10Z" || a.Reset7dAt != "2026-12-17T09:44:10Z" ||
+		a.ResetFableAt != "" || a.Enabled == nil || !*a.Enabled {
+		t.Fatal(a)
+	}
+	b := sanitizeTraceAccount(traceAccount{Status: "arbitrary", Plan: "unapproved", Platform: "unknown", Type: "oauth"})
+	if b.Status != "unknown" || b.Plan != "" || b.Platform != "" || b.Type != "oauth" {
+		t.Fatal(b)
+	}
+	rows := []traceAccount{{No: 99, Status: "failed"}, {No: 3, Status: "active"}, {No: 13, Status: "active"}, {No: 29, Status: "off"}}
+	sortTraceAccounts(rows)
+	if rows[0].No != 13 || rows[1].No != 3 || rows[2].No != 29 || rows[3].No != 99 {
+		t.Fatal(rows)
+	}
+}
+
 func TestCCMAXPostgresLocalHistoryAndOwnership(t *testing.T) {
 	raw := os.Getenv("CCMAX_TEST_DSN")
 	if raw == "" {

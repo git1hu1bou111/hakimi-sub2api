@@ -3,6 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
+import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
+import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import CCMAXTraceView from '../CCMAXTraceView.vue'
 
 const { get, replace } = vi.hoisted(() => ({ get: vi.fn(), replace: vi.fn() }))
@@ -11,7 +15,10 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {} }),
   useRouter: () => ({ replace })
 }))
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
+  useI18n: () => ({ t: (key: string) => key })
+}))
 vi.mock('@/components/layout/AppLayout.vue', () => ({
   default: { template: '<main><slot /></main>' }
 }))
@@ -19,6 +26,8 @@ vi.mock('@/components/layout/AppLayout.vue', () => ({
 const account = {
   no: 42, status: 'active', conc: 2, sess: 3, sess_max: 10,
   usage_5h: 0.3, usage_7d: 0.82, fable_usage: null,
+  enabled: true, platform: 'anthropic', plan: 'Claude Ultra',
+  created_at: '2026-01-01T13:00:00Z', reset_7d_at: '2026-12-31T00:00:00Z',
   label: 'fixture-private-label', session_key: 'fixture-private-value'
 }
 
@@ -46,8 +55,21 @@ describe('CCMAX trace accounts', () => {
     expect(table.props('selectable')).toBe(false)
     expect(table.props('clickableRows')).toBe(false)
     expect(table.props('columns').map((col: { key: string }) => col.key)).not.toContain('actions')
+    expect(table.props('columns').map((col: { label: string }) => col.label)).toEqual([
+      '名称', '账号 ID', '平台/类型', '状态', '调度', '用量窗口', '创建时间'
+    ])
+    expect(table.getComponent(PlatformTypeBadge).props('type')).toBeUndefined()
+    expect(table.getComponent(PlatformTypeBadge).text()).not.toContain('OAuth')
+    expect(table.getComponent(AccountStatusIndicator).props('readOnlyStatus')).toEqual({ label: '正常', tone: 'success' })
+    const toggle = table.getComponent(Toggle)
+    expect(toggle.props('readOnly')).toBe(true)
+    await toggle.trigger('click')
+    expect(toggle.emitted('update:modelValue')).toBeUndefined()
+    expect(table.findAllComponents(UsageProgressBar).map(bar => bar.props('label'))).toEqual(['5h', '7d'])
+    expect(table.findAllComponents(UsageProgressBar)[1].props('resetsAt')).toBe(account.reset_7d_at)
     expect(table.findAll('button, input, [contenteditable=true]')).toHaveLength(0)
     expect(table.text()).toContain('#42')
+    expect(table.text()).toContain('Claude Ultra')
     expect(table.text()).toContain('82%')
     expect(table.text()).not.toContain('fixture-private')
     await table.get('tbody tr').trigger('click')

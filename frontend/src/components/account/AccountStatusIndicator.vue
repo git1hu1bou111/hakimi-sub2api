@@ -1,5 +1,10 @@
 <template>
-  <div class="flex items-center gap-2">
+  <div v-if="readOnlyStatus" class="inline-flex items-center gap-1.5 whitespace-nowrap text-sm text-gray-700 dark:text-gray-300">
+    <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full"
+      :class="{ 'bg-green-500': readOnlyStatus.tone === 'success', 'bg-amber-500': readOnlyStatus.tone === 'warning', 'bg-red-500': readOnlyStatus.tone === 'danger', 'bg-gray-400': readOnlyStatus.tone === 'neutral' }" />
+    {{ readOnlyStatus.label }}
+  </div>
+  <div v-else-if="account" class="flex items-center gap-2">
     <!-- Rate Limit Display (429) - Two-line layout -->
     <div v-if="isRateLimited" class="flex flex-col items-center gap-1">
       <span class="badge text-xs badge-warning">{{ t('admin.accounts.status.rateLimited') }}</span>
@@ -168,7 +173,8 @@ import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdow
 const { t } = useI18n()
 
 const props = defineProps<{
-  account: Account
+  account?: Account
+  readOnlyStatus?: { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }
 }>()
 
 const emit = defineEmits<{
@@ -177,7 +183,7 @@ const emit = defineEmits<{
 
 // Computed: is rate limited (429)
 const isRateLimited = computed(() => {
-  if (!props.account.rate_limit_reset_at) return false
+  if (!props.account?.rate_limit_reset_at) return false
   return new Date(props.account.rate_limit_reset_at) > new Date()
 })
 
@@ -189,7 +195,7 @@ type AccountModelStatusItem = {
 
 // Computed: active model statuses (普通模型限流 + 积分耗尽 + 走积分中)
 const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
-  const extra = props.account.extra as Record<string, unknown> | undefined
+  const extra = props.account?.extra as Record<string, unknown> | undefined
   const modelLimits = extra?.model_rate_limits as
     | Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
     | undefined
@@ -271,22 +277,23 @@ const formatScopeName = (scope: string): string => {
 
 // Computed: is overloaded (529)
 const isOverloaded = computed(() => {
-  if (!props.account.overload_until) return false
+  if (!props.account?.overload_until) return false
   return new Date(props.account.overload_until) > new Date()
 })
 
 // Computed: is temp unschedulable
 const isTempUnschedulable = computed(() => {
-  if (!props.account.temp_unschedulable_until) return false
+  if (!props.account?.temp_unschedulable_until) return false
   return new Date(props.account.temp_unschedulable_until) > new Date()
 })
 
 // Computed: has error status
 const hasError = computed(() => {
-  return props.account.status === 'error'
+  return props.account?.status === 'error'
 })
 
 const isQuotaExceeded = computed(() => {
+  if (!props.account) return false
   const exceeded = (used?: number | null, limit?: number | null) =>
     typeof limit === 'number' && limit > 0 && typeof used === 'number' && used >= limit
   return (
@@ -298,7 +305,7 @@ const isQuotaExceeded = computed(() => {
 
 // Computed: countdown text for rate limit (429)
 const rateLimitCountdown = computed(() => {
-  return formatCountdown(props.account.rate_limit_reset_at)
+  return formatCountdown(props.account?.rate_limit_reset_at)
 })
 
 const rateLimitResumeText = computed(() => {
@@ -308,11 +315,11 @@ const rateLimitResumeText = computed(() => {
 
 // Computed: countdown text for overload (529)
 const overloadCountdown = computed(() => {
-  return formatCountdownWithSuffix(props.account.overload_until)
+  return formatCountdownWithSuffix(props.account?.overload_until)
 })
 
 const tempUnschedRecoveryText = computed(() => {
-  if (!isTempUnschedulable.value || !props.account.temp_unschedulable_until) return ''
+  if (!isTempUnschedulable.value || !props.account?.temp_unschedulable_until) return ''
   return t('admin.accounts.status.tempUnschedulableUntil', {
     time: formatDateTime(props.account.temp_unschedulable_until)
   })
@@ -320,6 +327,7 @@ const tempUnschedRecoveryText = computed(() => {
 
 // Computed: status badge class
 const statusClass = computed(() => {
+  if (!props.account) return 'badge-gray'
   if (hasError.value) {
     return 'badge-danger'
   }
@@ -340,6 +348,7 @@ const statusClass = computed(() => {
 
 // Computed: status text
 const statusText = computed(() => {
+  if (!props.account) return ''
   if (hasError.value) {
     return t('admin.accounts.status.error')
   }
@@ -359,7 +368,7 @@ const statusText = computed(() => {
 })
 
 const handleTempUnschedClick = () => {
-  if (!isTempUnschedulable.value) return
+  if (!props.account || !isTempUnschedulable.value) return
   emit('show-temp-unsched', props.account)
 }
 </script>

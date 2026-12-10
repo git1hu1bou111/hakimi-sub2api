@@ -25,6 +25,10 @@
           <p v-if="error" class="mt-3 text-sm text-red-600" role="alert">{{ error }}</p>
         </template>
         <template #table>
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-primary-50 px-4 py-3 text-sm font-medium text-primary-700 dark:bg-primary-900/25 dark:text-primary-300">
+            <span>账号列表 · 共 {{ total }} 个</span>
+            <span>正常优先 · 同状态 ID 倒序</span>
+          </div>
           <DataTable
             :columns="accountColumns"
             :data="accounts"
@@ -35,31 +39,42 @@
             :sticky-actions-column="false"
             :expandable-actions="false"
           >
-            <template #cell-name>
-              <span class="font-medium text-gray-900 dark:text-white">CCMAX 账号</span>
+            <template #cell-name="{ row }">
+              <span class="font-medium text-gray-900 dark:text-white">账号 {{ row.no }}</span>
             </template>
             <template #cell-no="{ value }">
               <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
             </template>
+            <template #cell-platform_type="{ row }">
+              <PlatformTypeBadge v-if="row.platform" :platform="row.platform" :type="row.type" :plan-type="row.plan" />
+              <span v-else class="text-gray-400">—</span>
+            </template>
             <template #cell-status="{ value }">
-              <span class="inline-flex rounded-full px-2 py-0.5 text-xs font-medium" :class="statusStyles[value] ?? statusStyles.unknown">
-                {{ statuses[value] ?? '未知' }}
-              </span>
+              <AccountStatusIndicator :read-only-status="{ label: statuses[value] ?? '未知', tone: statusTones[value] ?? 'neutral' }" />
             </template>
-            <template #cell-capacity="{ row }">
-              <span class="whitespace-nowrap tabular-nums">{{ num(row.conc) }} 并发 · {{ num(row.sess) }} / {{ num(row.sess_max) }} 会话</span>
+            <template #cell-schedulable="{ row }">
+              <Toggle v-if="typeof row.enabled === 'boolean'" read-only :model-value="row.enabled"
+                :label="row.enabled ? '调度已启用（只读）' : '调度已关闭（只读）'" />
+              <span v-else class="text-gray-400">—</span>
             </template>
-            <template v-for="usage in usageColumns" :key="usage.key" #[`cell-${usage.key}`]="{ value }">
-              <div class="min-w-24 tabular-nums">
-                {{ typeof value === 'number' ? Math.round(value * 100) + '%' : '—' }}
-                <progress
-                  v-if="typeof value === 'number'"
-                  :value="Math.min(100, Math.max(0, value * 100))"
-                  max="100"
-                  class="block h-1.5 w-full accent-primary-600"
-                  :aria-label="usage.label"
-                />
+            <template #cell-usage="{ row }">
+              <div v-if="hasUsage(row)" class="min-w-36 space-y-1">
+                <template v-for="window in usageWindows" :key="window.key">
+                  <UsageProgressBar
+                    v-if="typeof row[window.key] === 'number'"
+                    :label="window.label"
+                    :color="window.color"
+                    :utilization="row[window.key] * 100"
+                    :resets-at="row[window.reset]"
+                  />
+                </template>
               </div>
+              <span v-else class="text-gray-400">—</span>
+            </template>
+            <template #cell-created_at="{ value }">
+              <span class="whitespace-nowrap text-gray-500 dark:text-gray-400">
+                {{ value ? formatDate(value) : '—' }}
+              </span>
             </template>
             <template #empty>{{ error ? '账号列表读取失败' : '暂无匹配账号' }}</template>
           </DataTable>
@@ -134,31 +149,40 @@ import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import type { Column } from '@/components/common/types'
 import Icon from '@/components/icons/Icon.vue'
+import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
+import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
+import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
+import Toggle from '@/components/common/Toggle.vue'
+import type { AccountType, AccountPlatform } from '@/types'
 import api from '@/api/client'
 
 type Tab = 'accounts' | 'recent' | 'lookup'
 type RecordRow = { request_id: string; account_no: number; req_time: string; model: string; input: number; output: number; cache_create: number; cache_read: number }
-const usageColumns = [
-  { key: 'usage_5h', label: '5 小时用量' },
-  { key: 'usage_7d', label: '7 天用量' },
-  { key: 'fable_usage', label: 'Fable 用量' }
+const usageWindows = [
+  { key: 'usage_5h', label: '5h', reset: 'reset_5h_at', color: 'emerald' },
+  { key: 'usage_7d', label: '7d', reset: 'reset_7d_at', color: 'emerald' },
+  { key: 'fable_usage', label: 'F', reset: 'reset_fable_at', color: 'amber' }
 ] as const
-type AccountRow = { no: number; status: string; conc: number; sess: number; sess_max: number } & Record<typeof usageColumns[number]['key'], number | null>
+type AccountRow = {
+  no: number; status: string; enabled?: boolean; created_at?: string
+  platform?: AccountPlatform; type?: AccountType; plan?: string
+} & Record<typeof usageWindows[number]['key'], number | null>
+  & Partial<Record<typeof usageWindows[number]['reset'], string>>
+const hasUsage = (row: AccountRow) => usageWindows.some(window => typeof row[window.key] === 'number')
 const accountColumns: Column[] = [
-  { key: 'name', label: '名称' },
+  { key: 'name', label: '名称', class: 'min-w-48' },
   { key: 'no', label: '账号 ID' },
-  { key: 'capacity', label: '容量 / 负载' },
+  { key: 'platform_type', label: '平台/类型', class: 'min-w-36' },
   { key: 'status', label: '状态' },
-  ...usageColumns
+  { key: 'schedulable', label: '调度' },
+  { key: 'usage', label: '用量窗口', class: 'min-w-48' },
+  { key: 'created_at', label: '创建时间' }
 ]
 const tabs: { key: Tab; label: string }[] = [{ key:'accounts',label:'账号列表' },{ key:'recent',label:'最近记录' },{ key:'lookup',label:'请求查询' }]
 const statuses: Record<string,string> = { active:'正常', paused:'自动暂停', off:'已关调度', failed:'已失效', unknown:'未知' }
 const statusOptions = [{ value: '', label: '全部状态' }, ...Object.entries(statuses).map(([value, label]) => ({ value, label }))]
-const statusStyles: Record<string, string> = {
-  active: 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300',
-  paused: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
-  failed: 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300',
-  unknown: 'bg-gray-100 text-gray-700 dark:bg-dark-700 dark:text-gray-300'
+const statusTones: Record<string, 'success' | 'warning' | 'danger' | 'neutral'> = {
+  active: 'success', paused: 'warning', failed: 'danger', off: 'neutral'
 }
 const fields = [
   { key:'request_id',label:'请求编号',type:'text',placeholder:'输入完整编号' },

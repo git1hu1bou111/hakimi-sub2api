@@ -32,15 +32,78 @@ type traceRecord struct {
 	Write   int64  `json:"cache_create"`
 }
 type traceAccount struct {
-	No       int64    `json:"no"`
-	Status   string   `json:"status"`
-	Conc     int      `json:"conc"`
-	Sess     int      `json:"sess"`
-	SessMax  int      `json:"sess_max"`
-	FiveHour *float64 `json:"usage_5h"`
-	Week     *float64 `json:"usage_7d"`
-	Fable    *float64 `json:"fable_usage"`
+	No           int64    `json:"no"`
+	Status       string   `json:"status"`
+	Conc         int      `json:"conc"`
+	Sess         int      `json:"sess"`
+	SessMax      int      `json:"sess_max"`
+	FiveHour     *float64 `json:"usage_5h"`
+	Week         *float64 `json:"usage_7d"`
+	Fable        *float64 `json:"fable_usage"`
+	Enabled      *bool    `json:"enabled,omitempty"`
+	Platform     string   `json:"platform,omitempty"`
+	Type         string   `json:"type,omitempty"`
+	Plan         string   `json:"plan,omitempty"`
+	CreatedAt    string   `json:"created_at,omitempty"`
+	Reset5hAt    string   `json:"reset_5h_at,omitempty"`
+	Reset7dAt    string   `json:"reset_7d_at,omitempty"`
+	ResetFableAt string   `json:"reset_fable_at,omitempty"`
 }
+
+// The pool may return account labels, hints and other source strings. Only
+// allowlisted display metadata may be retained in the index or returned to UI.
+func sanitizeTraceAccount(a traceAccount) traceAccount {
+	switch a.Status {
+	case "active", "off", "paused", "failed":
+	default:
+		a.Status = "unknown"
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Plan)) {
+	case "claude ultra", "ultra":
+		a.Plan = "Claude Ultra"
+	case "claude max", "max":
+		a.Plan = "Claude Max"
+	case "claude max 5x", "max_5x", "max5x", "max 5x":
+		a.Plan = "Claude Max 5x"
+	case "claude max 20x", "max_20x", "max20x", "max 20x":
+		a.Plan = "Claude Max 20x"
+	case "claude pro", "pro":
+		a.Plan = "Claude Pro"
+	case "claude team", "team":
+		a.Plan = "Claude Team"
+	case "claude enterprise", "enterprise":
+		a.Plan = "Claude Enterprise"
+	case "claude free", "free":
+		a.Plan = "Claude Free"
+	default:
+		a.Plan = ""
+	}
+	switch a.Platform {
+	case "anthropic", "openai", "gemini", "grok":
+	default:
+		a.Platform = ""
+	}
+	if a.Platform == "" && a.Plan != "" {
+		a.Platform = "anthropic"
+	}
+	if a.Platform != "anthropic" {
+		a.Plan = ""
+	}
+	switch a.Type {
+	case "oauth", "apikey", "setup-token", "bedrock", "service_account":
+	default:
+		a.Type = ""
+	}
+	for _, value := range []*string{&a.CreatedAt, &a.Reset5hAt, &a.Reset7dAt, &a.ResetFableAt} {
+		if at := traceTime(*value); !at.IsZero() {
+			*value = at.UTC().Format(time.RFC3339)
+		} else {
+			*value = ""
+		}
+	}
+	return a
+}
+
 type tracePayload struct {
 	Results  []traceRecord  `json:"results"`
 	Accounts []traceAccount `json:"accounts"`
