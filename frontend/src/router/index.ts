@@ -229,6 +229,12 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/ccmax-trace',
+    name: 'CCMAXTrace',
+    component: () => import('@/views/user/CCMAXTraceView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: '溯源' }
+  },
+  {
     path: '/usage',
     name: 'Usage',
     component: () => import('@/views/user/UsageView.vue'),

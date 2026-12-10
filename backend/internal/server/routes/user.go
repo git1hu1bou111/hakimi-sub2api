@@ -24,6 +24,13 @@ func RegisterUserRoutes(
 	authenticated.Use(panelRateLimiter.Global())
 	// 用户管理面变更类操作入审计（含 TOTP 启用/禁用、step-up 验证、密码修改等安全事件）
 	authenticated.Use(gin.HandlerFunc(auditLog))
+	trace := authenticated.Group("/ccmax-trace")
+	trace.GET("/settings", h.Usage.CCMAXTrace(settingService, "settings"))
+	trace.PUT("/settings", h.Usage.CCMAXTrace(settingService, "settings"))
+	trace.GET("/access", h.Usage.CCMAXTrace(settingService, "access"))
+	for _, mode := range []string{"accounts", "recent", "lookup"} {
+		trace.GET("/"+mode, panelRateLimiter.Heavy(), h.Usage.CCMAXTrace(settingService, mode))
+	}
 	{
 		// 用户接口
 		user := authenticated.Group("/user")
