@@ -135,7 +135,11 @@ func TestCCMAXPostgresLocalHistoryAndOwnership(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, s := range []string{string(migration),
+	liveMigration, e := os.ReadFile(filepath.Join("..", "..", "migrations", "252_ccmax_trace_realtime.sql"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, s := range []string{string(migration), string(liveMigration),
 		`CREATE TABLE usage_logs (user_id bigint, upstream_request_id varchar(128), created_at timestamptz)`,
 		`INSERT INTO ccmax_trace_snapshot(id,accounts,started_at,synced_at) VALUES (1, '[{"no":12,"status":"active"},{"no":18,"status":"active"}]',now()-interval '1 min',now())`,
 		`INSERT INTO usage_logs VALUES (7,'request-older',now()-interval '3 hours'),(7,'request-older',now()-interval '3 hours'),(8,'request-new',now()-interval '1 min')`,

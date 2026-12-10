@@ -106,7 +106,7 @@
           </div>
         </form>
         <div v-else class="flex items-center justify-between gap-3">
-          <p class="text-sm text-gray-500">数据源最近 2 小时的记录</p>
+          <p class="text-sm text-gray-500">数据源最近 2 小时的记录 · {{ page === 1 ? '第一页每 5 秒自动刷新' : '翻页时暂停自动刷新' }}</p>
           <button class="btn btn-secondary" :disabled="loading" @click="search">刷新</button>
         </div>
         <p v-if="syncNote" class="text-sm text-gray-500" role="status">{{ syncNote }}</p>
@@ -140,7 +140,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -197,9 +197,14 @@ const ranges = [{ key:'write',label:'缓存写入 Token' },{ key:'read',label:'�
 const route = useRoute(), router = useRouter()
 const active = ref<Tab>(tabs.find(t => t.key === route.query.tab)?.key ?? 'accounts')
 const account = ref(''), status = ref(''), filters = reactive<Record<string,string | number>>({})
-type SyncStatus = { state: 'pending' | 'syncing' | 'ready' | 'stale'; synced_at: string | null }
+type SyncStatus = {
+  state: 'pending' | 'syncing' | 'ready' | 'stale'; synced_at: string | null
+  realtime?: boolean; latest_polled_at?: string; latest_record_at?: string
+  history_synced_at?: string; history_state?: 'pending' | 'syncing' | 'ready' | 'stale'
+}
 const items = ref<(AccountRow | RecordRow)[]>([]), loading = ref(false), error = ref('')
 const sync = ref<SyncStatus>()
+const refreshing = ref(false)
 const page = ref(1), total = ref(0), size = 30
 const pages = computed(() => Math.max(1, Math.ceil(total.value / size)))
 const accounts = computed(() => items.value as AccountRow[])
@@ -209,6 +214,14 @@ const formatter = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',yea
 const formatDate = (s:string) => formatter.format(new Date(s))
 const syncNote = computed(() => {
   if (!sync.value) return ''
+  if (sync.value.realtime) {
+    const live = sync.value.latest_polled_at ? formatDate(sync.value.latest_polled_at) : '等待首次同步'
+    const latest = sync.value.latest_record_at ? '；最新记录时间：' + formatDate(sync.value.latest_record_at) : ''
+    const status = sync.value.state === 'stale' ? '最新记录同步暂有延迟，保留已入库结果。' : ''
+    const history = sync.value.history_synced_at ?? sync.value.synced_at
+    const historyNote = sync.value.history_state === 'ready' ? '历史扫描已完成' : sync.value.history_state === 'stale' ? '历史补齐重试中' : '历史记录后台补齐中'
+    return status + '最新记录同步：' + live + latest + '。' + historyNote + (history ? '（上次完成：' + formatDate(history) + '）' : '') + '。'
+  }
   const { state, synced_at } = sync.value
   const last = synced_at ? '上次完整同步：' + formatDate(synced_at) : '尚未完成首次同步'
   if (state === 'pending') return '等待后台首次同步。'
@@ -218,29 +231,35 @@ const syncNote = computed(() => {
 })
 const num = (n:number) => n.toLocaleString('zh-CN')
 let sequence = 0
+let disposed = false
+let refreshTimer: ReturnType<typeof setInterval> | undefined
 let applied: Record<string, unknown> = {}
-async function load() {
+async function load(quiet = false) {
+  if (disposed || (quiet && (loading.value || refreshing.value))) return
   const current = ++sequence
-  loading.value = true
-  error.value = ''
-  items.value = []
+  loading.value = !quiet
+  refreshing.value = quiet
+  if (!quiet) {
+    error.value = ''
+    items.value = []
+  }
   try {
     const { data } = await api.get('/ccmax-trace/' + active.value, {params: {...applied,page:page.value,page_size:size}})
-    if (current !== sequence) return
+    if (disposed || current !== sequence) return
     if (page.value > Math.max(1, Math.ceil(data.total / size))) {
       page.value = Math.max(1, Math.ceil(data.total / size))
       return await load()
     }
+    error.value = ''
     items.value = data.items
     total.value = data.total
     sync.value = data.sync
   } catch (e) {
     if (current === sequence) {
       error.value = (e as { message?: string })?.message || '读取溯源数据失败'
-      total.value = 0
-      sync.value = undefined
+      if (!quiet) { total.value = 0; sync.value = undefined }
     }
-  } finally { if (current === sequence) loading.value = false }
+  } finally { if (current === sequence) { loading.value = false; refreshing.value = false } }
 }
 function search() {
   page.value = 1
@@ -260,7 +279,22 @@ function goToAccountPage(nextPage: number) {
 }
 function move(offset:number) { page.value += offset; void load() }
 function select(tab:Tab) { active.value = tab; void router.replace({query:{tab}}); search() }
-onMounted(search)
+function refreshRecent() {
+  if (!disposed && document.visibilityState === 'visible' && active.value === 'recent' && page.value === 1) {
+    void load(true)
+  }
+}
+onMounted(() => {
+  search()
+  refreshTimer = setInterval(refreshRecent, 5000)
+  document.addEventListener('visibilitychange', refreshRecent)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  sequence++
+  clearInterval(refreshTimer)
+  document.removeEventListener('visibilitychange', refreshRecent)
+})
 </script>
 
 <style scoped>

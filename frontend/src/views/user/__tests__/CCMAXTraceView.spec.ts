@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -32,6 +32,7 @@ const account = {
 }
 
 describe('CCMAX trace accounts', () => {
+  afterEach(() => vi.useRealTimers())
   beforeEach(() => {
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
@@ -39,6 +40,7 @@ describe('CCMAX trace accounts', () => {
         media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn()
       }))
     })
+    Object.defineProperty(document, 'visibilityState', {configurable: true, value: 'visible'})
     get.mockReset()
     get.mockResolvedValue({ data: { items: [account], total: 60, truncated: false } })
     replace.mockReset()
@@ -144,4 +146,71 @@ describe('CCMAX trace accounts', () => {
     })
     wrapper.unmount()
   })
+  it('refreshes recent page one quietly every five seconds and stops on hidden tabs, pagination, and unmount', async () => {
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const wrapper=mount(CCMAXTraceView)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(get).toHaveBeenCalledTimes(1) // account list is not polled
+    const record=(id:string)=>({request_id:id,account_no:42,req_time:'2026-12-10T10:30:00Z',model:'fixture',input:1,output:2,cache_create:0,cache_read:0})
+    get.mockResolvedValue({data:{items:[record('r1')],total:60,sync:{realtime:true,state:'ready',synced_at:null,latest_polled_at:'2026-12-10T10:30:02Z',history_state:'syncing'}}})
+    await wrapper.findAll('nav[aria-label="溯源子页面"] button')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('最新记录同步')
+    expect(wrapper.text()).toContain('历史记录后台补齐中')
+    let resolve!: (v:unknown)=>void
+    get.mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('r1')
+    expect(wrapper.text()).not.toContain('正在读取')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(get).toHaveBeenCalledTimes(3) // no overlapping quiet request
+    resolve({data:{items:[record('r2')],total:60}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('r2')
+    Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'})
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(get).toHaveBeenCalledTimes(3)
+    Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'})
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(4)
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click')
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(5)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(get).toHaveBeenCalledTimes(5)
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(10000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(get).toHaveBeenCalledTimes(5)
+  })
+
+  it('retains records after a quiet error and ignores a stale refresh after changing tabs', async () => {
+    vi.useFakeTimers({toFake:['setInterval','clearInterval']})
+    const wrapper=mount(CCMAXTraceView)
+    await flushPromises()
+    const row={request_id:'keep-row',account_no:42,req_time:'2026-12-10T10:30:00Z',model:'fixture',input:1,output:2,cache_create:0,cache_read:0}
+    get.mockResolvedValue({data:{items:[row],total:1}})
+    await wrapper.findAll('nav[aria-label="溯源子页面"] button')[1].trigger('click')
+    await flushPromises()
+    get.mockRejectedValueOnce(new Error('temporary error'))
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.text()).toContain('keep-row')
+    expect(wrapper.text()).toContain('temporary error')
+    let resolve!: (v:unknown)=>void
+    get.mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
+    await vi.advanceTimersByTimeAsync(5000)
+    get.mockResolvedValueOnce({data:{items:[account],total:1}})
+    await wrapper.findAll('nav[aria-label="溯源子页面"] button')[0].trigger('click')
+    await flushPromises()
+    resolve({data:{items:[row],total:1}})
+    await flushPromises()
+    expect(wrapper.getComponent(DataTable).text()).toContain('#42')
+    expect(wrapper.text()).not.toContain('keep-row')
+    wrapper.unmount()
+  })
+
 })

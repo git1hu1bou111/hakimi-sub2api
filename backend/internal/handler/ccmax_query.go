@@ -13,15 +13,26 @@ import (
 )
 
 type ccmaxSyncStatus struct {
-	SyncedAt *time.Time `json:"synced_at"`
-	State    string     `json:"state"`
+	SyncedAt        *time.Time `json:"synced_at"`
+	State           string     `json:"state"`
+	Realtime        bool       `json:"realtime"`
+	LatestPolledAt  *time.Time `json:"latest_polled_at,omitempty"`
+	LatestRecordAt  *time.Time `json:"latest_record_at,omitempty"`
+	HistorySyncedAt *time.Time `json:"history_synced_at,omitempty"`
+	HistoryState    string     `json:"history_state,omitempty"`
+	HistoryOffset   int64      `json:"history_offset,omitempty"`
 }
 
 func traceSnapshot(ctx context.Context, tx *sql.Tx, now time.Time) ([]traceAccount, ccmaxSyncStatus, error) {
 	var accounts []byte
 	var started, synced, failed sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT accounts, started_at, synced_at, failed_at FROM ccmax_trace_snapshot WHERE id=1`).
-		Scan(&accounts, &started, &synced, &failed)
+	var liveID sql.NullInt64
+	var polled, newest, liveFailed, historyStarted, historySynced, historyFailed sql.NullTime
+	var historyOffset sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT s.accounts, s.started_at, s.synced_at, s.failed_at, l.id,
+ l.latest_polled_at,l.latest_record_at,l.latest_failed_at,l.history_started_at,l.history_synced_at,l.history_failed_at,l.history_offset
+ FROM ccmax_trace_snapshot s LEFT JOIN ccmax_trace_sync_state l ON l.id=s.id WHERE s.id=1`).
+		Scan(&accounts, &started, &synced, &failed, &liveID, &polled, &newest, &liveFailed, &historyStarted, &historySynced, &historyFailed, &historyOffset)
 	status := ccmaxSyncStatus{State: "pending"}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, status, nil
@@ -46,9 +57,48 @@ func traceSnapshot(ctx context.Context, tx *sql.Tx, now time.Time) ([]traceAccou
 	if status.State == "ready" && now.Sub(synced.Time) > ccmaxSyncTimeout+2*ccmaxSyncInterval {
 		status.State = "stale"
 	}
+	if liveID.Valid {
+		status.Realtime = true
+		status.State = ccmaxFreshness(now, polled, liveFailed)
+		if polled.Valid {
+			status.LatestPolledAt = &polled.Time
+		}
+		if newest.Valid {
+			status.LatestRecordAt = &newest.Time
+		}
+		if historySynced.Valid {
+			status.HistorySyncedAt = &historySynced.Time
+		}
+		status.HistoryOffset = historyOffset.Int64
+		status.HistoryState = "pending"
+		if historySynced.Valid {
+			status.HistoryState = "ready"
+		}
+		if historyStarted.Valid && historyStarted.Time.After(historySynced.Time) {
+			status.HistoryState = "syncing"
+		}
+		if historyFailed.Valid && historyFailed.Time.After(historySynced.Time) && historyFailed.Time.After(historyStarted.Time) {
+			status.HistoryState = "stale"
+		}
+	}
 	var rows []traceAccount
 	err = json.Unmarshal(accounts, &rows)
 	return rows, status, err
+}
+
+// A quiet upstream is not a failed sync: freshness tracks successful polling,
+// not the age of the newest request. Historical backfill never makes live data stale.
+func ccmaxFreshness(now time.Time, polled, failed sql.NullTime) string {
+	if !polled.Valid {
+		if failed.Valid {
+			return "stale"
+		}
+		return "pending"
+	}
+	if now.Sub(polled.Time) > ccmaxLiveStale || failed.Valid && failed.Time.After(polled.Time) {
+		return "stale"
+	}
+	return "ready"
 }
 
 type traceSQL struct {

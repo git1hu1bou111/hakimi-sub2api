@@ -1,15 +1,10 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log"
-	"os"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -31,149 +26,6 @@ func ProvideUsageHandler(usage *service.UsageService, keys *service.APIKeyServic
 	h := NewUsageHandler(usage, keys, ops, settings, channel)
 	h.traceIndex = &ccmaxIndex{db: db}
 	return h
-}
-
-// All processes may run the ticker, but only the session holding the DB advisory
-// lock may read from the source. That holds during rolling overlaps too.
-func (h *UsageHandler) StartCCMAXTrace() func() {
-	if h.traceIndex == nil || h.settingService == nil || os.Getenv("CCMAX_TRACE_ORIGIN") == "" {
-		return func() {}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		for {
-			h.pollCCMAX(ctx)
-			timer := time.NewTimer(ccmaxSyncInterval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-	}()
-	return cancel
-}
-
-func (h *UsageHandler) pollCCMAX(parent context.Context) {
-	ctx, cancel := context.WithTimeout(parent, ccmaxSyncTimeout)
-	defer cancel()
-	cfg, err := h.settingService.GetCCMAXTraceSettings(ctx)
-	if err != nil || !cfg.Enabled {
-		return
-	}
-	if err = h.traceIndex.sync(ctx); err != nil && parent.Err() == nil {
-		// Never log upstream addresses, tokens, response bodies, IDs or raw errors.
-		log.Print("CCMAX trace sync failed; previously indexed records retained")
-	}
-}
-
-func (idx *ccmaxIndex) sync(ctx context.Context) error {
-	conn, e := idx.db.Conn(ctx)
-	if e != nil {
-		return e
-	}
-	defer conn.Close()
-	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
-	var locked bool
-	if e = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", ccmaxLeaseID).Scan(&locked); e != nil {
-		discard()
-		return e
-	}
-	if !locked {
-		return nil
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		var released bool
-		if err := conn.QueryRowContext(cleanup, "SELECT pg_advisory_unlock($1)", ccmaxLeaseID).Scan(&released); err != nil || !released {
-			discard()
-		}
-	}()
-
-	if _, e = conn.ExecContext(ctx, `INSERT INTO ccmax_trace_snapshot(id,started_at) VALUES (1,now()) ON CONFLICT(id) DO UPDATE SET started_at=EXCLUDED.started_at`); e != nil {
-		return e
-	}
-	e = syncCCMAXSource(ctx, conn)
-	if e != nil {
-		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(cleanup, `UPDATE ccmax_trace_snapshot SET failed_at=now() WHERE id=1`)
-		return e
-	}
-	_, e = conn.ExecContext(ctx, `UPDATE ccmax_trace_snapshot SET synced_at=now() WHERE id=1`)
-	return e
-}
-
-func syncCCMAXSource(ctx context.Context, conn *sql.Conn) error {
-	source, e := newTraceSource()
-	if e != nil {
-		return e
-	}
-	var login struct {
-		Customer json.RawMessage `json:"customer"`
-	}
-	cred, _ := json.Marshal(map[string]string{"username": source.user, "password": source.password})
-	if source.call(ctx, "POST", "login", bytes.NewReader(cred), &login) != nil || len(login.Customer) == 0 {
-		return errTraceSource
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = source.call(ctx, "POST", "logout", nil, &struct{}{})
-	}()
-	var pool tracePayload
-	if e = source.call(ctx, "GET", "pool", nil, &pool); e != nil || pool.Error != "" || pool.Accounts == nil {
-		return errTraceSource
-	}
-	for i := range pool.Accounts {
-		pool.Accounts[i] = sanitizeTraceAccount(pool.Accounts[i])
-	}
-	accountData, e := json.Marshal(pool.Accounts)
-	if e != nil {
-		return e
-	}
-	if _, e = conn.ExecContext(ctx, `UPDATE ccmax_trace_snapshot SET accounts=$1::jsonb WHERE id=1`, string(accountData)); e != nil {
-		return e
-	}
-
-	now := time.Now()
-	err := walkCCMAXPages(ctx, ccmaxPageDelay, func(ctx context.Context, offset int) (tracePayload, error) {
-		var page tracePayload
-		e := source.call(ctx, "GET", fmt.Sprintf("recent?limit=%d&offset=%d", ccmaxPageSize, offset), nil, &page)
-		if page.Error != "" || page.Results == nil {
-			e = errTraceSource
-		}
-		return page, e
-	}, func(ctx context.Context, records []traceRecord) error {
-		clean := make([]traceRecord, 0, len(records))
-		for _, r := range records {
-			at := traceTime(r.At)
-			r.ID, r.Model = source.clean(r.ID), source.clean(r.Model)
-			if r.ID == "" || at.Before(now.Add(-ccmaxRetention)) || at.After(now.Add(5*time.Minute)) {
-				continue
-			}
-			r.At = at.Format(time.RFC3339Nano)
-			clean = append(clean, r)
-		}
-		return storeCCMAXRecords(ctx, conn, clean)
-	})
-	if err != nil {
-		return err
-	}
-
-	// Bounded cleanup transactions keep hot gateway activity independent.
-	for {
-		n, err := conn.ExecContext(ctx, `DELETE FROM ccmax_trace_records WHERE ctid IN
-      (SELECT ctid FROM ccmax_trace_records WHERE req_at < $1 ORDER BY req_at LIMIT 5000)`, time.Now().Add(-ccmaxRetention))
-		if err != nil {
-			return err
-		}
-		if deleted, err := n.RowsAffected(); err != nil || deleted < 5000 {
-			return err
-		}
-	}
 }
 
 // The overlap reduces gaps when concurrent writes move offsets. Pending rows at
