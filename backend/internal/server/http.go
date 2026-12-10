@@ -24,7 +24,7 @@ import (
 // ProviderSet 提供服务器层的依赖
 var ProviderSet = wire.NewSet(
 	ProvideRouter,
-	ProvideHTTPServer,
+	ProvideHTTPServerWithCCMAX,
 )
 
 // ProvideRouter 提供路由器
@@ -108,6 +108,13 @@ func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig) {
 			log.Printf("Warning: server.trusted_proxies is not configured; disabling the forwarded-IP compatibility switch will use direct peer addresses only")
 		}
 	}
+}
+
+func ProvideHTTPServerWithCCMAX(cfg *config.Config, router *gin.Engine, handlers *handler.Handlers) *http.Server {
+	server := ProvideHTTPServer(cfg, router)
+	stop := handlers.Usage.StartCCMAXTrace()
+	server.RegisterOnShutdown(stop)
+	return server
 }
 
 // ProvideHTTPServer 提供 HTTP 服务器

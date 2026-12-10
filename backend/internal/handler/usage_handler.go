@@ -51,6 +51,7 @@ type UsageHandler struct {
 	opsService     *service.OpsService
 	settingService *service.SettingService
 	channelService *service.ChannelService
+	traceIndex     *ccmaxIndex
 }
 
 // NewUsageHandler creates a new UsageHandler

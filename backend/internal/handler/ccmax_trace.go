@@ -1,12 +1,11 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -16,13 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"golang.org/x/sync/errgroup"
 )
 
 type traceRecord struct {
@@ -163,153 +159,23 @@ func (h *UsageHandler) CCMAXTrace(settings traceSettingsStore, mode string) gin.
 			return
 		}
 
-		allowed := map[string]bool{}
-		if !admin {
-			start := time.Now().Add(-36 * time.Hour)
-			for page := 1; page <= 10; page++ {
-				logs, _, e := h.usageService.ListWithFilters(ctx, pagination.PaginationParams{Page: page, PageSize: 100, SortBy: "created_at", SortOrder: "desc"}, usagestats.UsageLogFilters{UserID: subject.UserID, StartTime: &start})
-				if e != nil {
-					response.Error(c, 503, "本地请求归属暂不可核对")
-					return
-				}
-				for _, log := range logs {
-					// Do not use the local request ID: client-supplied IDs are not proof of ownership.
-					if log.UpstreamRequestID != nil && *log.UpstreamRequestID != "" {
-						allowed[*log.UpstreamRequestID] = true
-					}
-				}
-				if len(logs) < 100 {
-					break
-				}
-			}
-		}
-		source, e := newTraceSource()
-		if e != nil {
-			response.Error(c, 503, "溯源数据源尚未配置")
+		if h.traceIndex == nil || subject.UserID <= 0 {
+			response.Error(c, 503, "溯源索引尚未就绪")
 			return
 		}
-		var login struct {
-			Customer json.RawMessage `json:"customer"`
-		}
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		credential, _ := json.Marshal(map[string]string{"username": source.user, "password": source.password})
-		if source.call(ctx, "POST", "login", bytes.NewReader(credential), &login) != nil || len(login.Customer) == 0 {
-			response.Error(c, 502, "溯源数据源暂不可用")
-			return
-		}
-		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
-			defer stop()
-			_ = source.call(cleanup, "POST", "logout", nil, &struct{}{})
-		}()
-		fetch := func(ctx context.Context, path string) (tracePayload, error) {
-			var result tracePayload
-			err := source.call(ctx, "GET", path, nil, &result)
-			if result.Error != "" {
-				err = errTraceSource
-			}
-			return result, err
-		}
-		rows := []traceRecord{}
-		ownedAccounts := map[int64]bool{}
-		truncated := false
 		page, size := response.ParsePagination(c)
 		size = min(size, 50)
-		consume := func(result tracePayload) {
-			for _, r := range result.Results {
-				if !admin && !allowed[r.ID] {
-					continue
-				}
-				ownedAccounts[r.Account] = true
-				r.ID = source.clean(r.ID)
-				r.Model = source.clean(r.Model)
-				at := traceTime(r.At)
-				if r.ID == "" || at.IsZero() || !filters.match(r, at) {
-					continue
-				}
-				r.At = at.Format(time.RFC3339)
-				rows = append(rows, r)
-			}
-		}
-		if admin && mode == "recent" {
-			if page > 10000 {
-				response.Error(c, 400, "页码超出范围")
-				return
-			}
-			result, e := fetch(ctx, fmt.Sprintf("recent?limit=%d&offset=%d", size, (page-1)*size))
-			if e != nil {
-				response.Error(c, 502, "读取溯源记录失败")
-				return
-			}
-			consume(result)
-			response.Success(c, gin.H{"items": rows, "total": result.Total, "truncated": false})
+		if size <= 0 || page < 1 || page > math.MaxInt/size {
+			response.Error(c, 400, "页码超出范围")
 			return
 		}
-		if mode != "accounts" || !admin {
-			path := "recent?limit=50&offset=0"
-			if filters.id != "" {
-				path = "lookup?q=" + url.QueryEscape(filters.id)
-			}
-			if admin || len(allowed) > 0 {
-				first, e := fetch(ctx, path)
-				if e != nil {
-					response.Error(c, 502, "读取溯源记录失败")
-					return
-				}
-				consume(first)
-				if filters.id == "" && first.More {
-					const scanLimit = 900
-					truncated = first.Total > scanLimit
-					pages := max(1, (min(first.Total, scanLimit)+49)/50)
-					next := make([]tracePayload, pages-1)
-					group, readCtx := errgroup.WithContext(ctx)
-					group.SetLimit(4)
-					for i := range next {
-						group.Go(func() error {
-							var e error
-							next[i], e = fetch(readCtx, fmt.Sprintf("recent?limit=50&offset=%d", (i+1)*50))
-							return e
-						})
-					}
-					if group.Wait() != nil {
-						response.Error(c, 502, "读取溯源记录失败")
-						return
-					}
-					for _, result := range next {
-						consume(result)
-					}
-				}
-			}
-		}
-		if mode == "accounts" {
-			result, e := fetch(ctx, "pool")
-			if e != nil {
-				response.Error(c, 502, "读取溯源账号失败")
-				return
-			}
-			accounts := []traceAccount{}
-			for _, a := range result.Accounts {
-				if !admin && !ownedAccounts[a.No] {
-					continue
-				}
-				switch a.Status {
-				case "active", "off", "paused", "failed":
-				default:
-					a.Status = "unknown"
-				}
-				if st := c.Query("status"); st != "" && st != a.Status {
-					continue
-				}
-				if q := strings.TrimSpace(c.Query("account")); q != "" && !strings.Contains(strconv.FormatInt(a.No, 10), strings.TrimPrefix(q, "#")) {
-					continue
-				}
-				accounts = append(accounts, a)
-			}
-			response.Success(c, gin.H{"items": tracePage(accounts, page, size), "total": len(accounts), "truncated": truncated})
+		result, err := h.traceIndex.query(ctx, mode, admin, subject.UserID, filters, page, size,
+			c.Query("status"), strings.TrimSpace(c.Query("account")))
+		if err != nil {
+			response.Error(c, 503, "读取本地溯源索引失败")
 			return
 		}
-		response.Success(c, gin.H{"items": tracePage(rows, page, size), "total": len(rows), "truncated": truncated})
+		response.Success(c, result)
 	}
 }
 
