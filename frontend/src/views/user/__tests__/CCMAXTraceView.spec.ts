@@ -80,6 +80,26 @@ describe('CCMAX trace accounts', () => {
     wrapper.unmount()
   })
 
+  it('renders account 842 Ultra 20x using the original badge and keeps it read-only', async () => {
+    get.mockResolvedValue({ data: { items: [{ ...account, no: 842, plan: 'Claude Ultra 20x' }], total: 1 } })
+    const wrapper = mount(CCMAXTraceView)
+    await flushPromises()
+    const table = wrapper.getComponent(DataTable)
+    const badge = table.getComponent(PlatformTypeBadge)
+    expect(table.text()).toContain('#842')
+    expect(badge.text()).toContain('Anthropic')
+    expect(badge.text()).toContain('Claude Ultra 20x')
+    expect(badge.props('type')).toBeUndefined()
+    expect(badge.text()).not.toContain('OAuth')
+    const toggle = table.getComponent(Toggle)
+    expect(toggle.props('readOnly')).toBe(true)
+    await toggle.trigger('click')
+    expect(toggle.emitted('update:modelValue')).toBeUndefined()
+    expect(table.findAll('button, input, [contenteditable=true]')).toHaveLength(0)
+    expect(get).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('uses the native paginator and preserves the applied filter across pages', async () => {
     const wrapper = mount(CCMAXTraceView)
     await flushPromises()

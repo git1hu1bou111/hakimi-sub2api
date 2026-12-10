@@ -61,6 +61,8 @@ func sanitizeTraceAccount(a traceAccount) traceAccount {
 	switch strings.ToLower(strings.TrimSpace(a.Plan)) {
 	case "claude ultra", "ultra":
 		a.Plan = "Claude Ultra"
+	case "claude ultra 20x", "ultra_20x", "ultra20x", "ultra 20x":
+		a.Plan = "Claude Ultra 20x"
 	case "claude max", "max":
 		a.Plan = "Claude Max"
 	case "claude max 5x", "max_5x", "max5x", "max 5x":
