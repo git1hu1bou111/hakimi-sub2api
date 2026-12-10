@@ -387,7 +387,7 @@ func intelligenceRetryable(point IntelligencePoint) bool {
 		return false
 	}
 	switch point.Detail {
-	case "network_error", "timeout", "timeout_or_read_error", "invalid_response", "response_error":
+	case "network_error", "timeout", "timeout_or_read_error", "invalid_response", "response_error", "stream_incomplete", "empty_response":
 		return true
 	}
 	code, err := strconv.Atoi(strings.TrimPrefix(point.Detail, "http_"))
@@ -448,44 +448,60 @@ func (s *ChannelMonitorIntelligence) probeOnce(ctx context.Context, key string) 
 	return classifyIntelligenceAnswer(raw), 0
 }
 
-func classifyIntelligenceAnswer(raw []byte) IntelligencePoint {
-	point := IntelligencePoint{Status: "red"}
-	var body struct {
-		Error      json.RawMessage `json:"error"`
-		Status     string          `json:"status"`
-		OutputText string          `json:"output_text"`
-		Output     []struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"output"`
-	}
-	if json.Unmarshal(raw, &body) != nil {
-		point.Detail = "invalid_response"
-		return point
-	}
-	if (len(body.Error) > 0 && string(body.Error) != "null") || (body.Status != "" && body.Status != "completed") {
-		point.Detail = "response_error"
-		return point
-	}
-	text := body.OutputText
-	if text == "" {
-		for _, output := range body.Output {
-			if output.Type != "message" || output.Role != "assistant" {
-				continue
-			}
-			for _, content := range output.Content {
-				if content.Type == "output_text" {
-					text += content.Text
-				}
+type intelligenceResponse struct {
+	Error      json.RawMessage          `json:"error"`
+	Status     string                   `json:"status"`
+	OutputText string                   `json:"output_text"`
+	Output     []intelligenceOutputItem `json:"output"`
+}
+
+type intelligenceOutputItem struct {
+	Type    string `json:"type"`
+	Role    string `json:"role"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+func (item intelligenceOutputItem) writeText(text *strings.Builder) {
+	if item.Type == "message" && item.Role == "assistant" {
+		for _, part := range item.Content {
+			if part.Type == "output_text" {
+				text.WriteString(part.Text)
 			}
 		}
 	}
-	point.Status = "yellow"
-	point.Detail = "answer_mismatch"
+}
+
+func (r intelligenceResponse) answer() (string, string) {
+	if (len(r.Error) > 0 && string(r.Error) != "null") || (r.Status != "" && r.Status != "completed") {
+		return "", "response_error"
+	}
+	if r.OutputText != "" {
+		return r.OutputText, ""
+	}
+	var text strings.Builder
+	for _, output := range r.Output {
+		output.writeText(&text)
+	}
+	return text.String(), ""
+}
+
+func classifyIntelligenceAnswer(raw []byte) IntelligencePoint {
+	var body intelligenceResponse
+	if json.Unmarshal(raw, &body) != nil {
+		return IntelligencePoint{Status: "red", Detail: "invalid_response"}
+	}
+	text, problem := body.answer()
+	if problem != "" {
+		return IntelligencePoint{Status: "red", Detail: problem}
+	}
+	return classifyIntelligenceText(text)
+}
+
+func classifyIntelligenceText(text string) IntelligencePoint {
+	point := IntelligencePoint{Status: "yellow", Detail: "answer_mismatch"}
 	if strings.TrimSpace(text) == "21" {
 		point.Status, point.Detail = "green", "answer_21"
 	}
@@ -499,8 +515,9 @@ func (s *ChannelMonitorIntelligence) probeAccountOnce(ctx context.Context, accou
 	return s.probeAccountWithKeyOnce(ctx, account, nil, IntelligenceModel)
 }
 
-func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(ctx context.Context, account *Account, key *APIKey, model string) (IntelligencePoint, time.Duration) {
-	ctx = withIntelligenceProbeDeadline(ctx)
+func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Context, account *Account, key *APIKey, model string) (IntelligencePoint, time.Duration) {
+	ctx, cancel := context.WithCancel(withIntelligenceProbeDeadline(parent))
+	defer cancel()
 	point := IntelligencePoint{Status: "red", Detail: "response_error"}
 	if s.accountTest == nil || s.accountTest.openaiGatewayService == nil {
 		point.Detail = "request_error"
@@ -509,9 +526,9 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(ctx context.Context
 	payload, _ := json.Marshal(map[string]any{
 		"model": model, "input": IntelligencePrompt,
 		"reasoning": map[string]string{"effort": "medium"},
-		"stream":    false, "store": false, "tools": []any{}, "tool_choice": "none",
+		"stream":    true, "store": false, "tools": []any{}, "tool_choice": "none",
 	})
-	recorder := httptest.NewRecorder()
+	recorder := &intelligenceStreamRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	c, _ := gin.CreateTestContext(recorder)
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload)).WithContext(ctx)
@@ -522,22 +539,43 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(ctx context.Context
 		c.Request.Header.Set("Authorization", "Bearer "+key.Key)
 	}
 	_, err := s.accountTest.openaiGatewayService.Forward(ctx, c, account, payload)
-	if ctx.Err() != nil {
+	if parent.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		point.Detail = "timeout"
 		return point, 0
 	}
-	if err != nil || recorder.Code < 200 || recorder.Code >= 300 {
-		point.Detail = fmt.Sprintf("http_%d", recorder.Code)
-		if recorder.Code == http.StatusOK {
-			point.Detail = "response_error"
-		}
-		return point, intelligenceRetryAfter(recorder.Header().Get("Retry-After"), time.Now())
-	}
-	if recorder.Body.Len() > 1<<20 {
+	if recorder.tooLarge {
 		point.Detail = "response_too_large"
 		return point, 0
 	}
-	return classifyIntelligenceAnswer(recorder.Body.Bytes()), 0
+	// Forward can request failover before committing any downstream headers.
+	// Preserve the upstream status and retry hint for the monitor's retry policy.
+	var failover *UpstreamFailoverError
+	if errors.As(err, &failover) && failover.StatusCode >= 400 {
+		if failover.ConnectionResetBeforeOutput {
+			point.Detail = "stream_incomplete"
+			return point, 0
+		}
+		point.Detail = fmt.Sprintf("http_%d", failover.StatusCode)
+		retryAfter := intelligenceRetryAfter(failover.ResponseHeaders.Get("Retry-After"), time.Now())
+		if failover.UpstreamRetryAfter > retryAfter {
+			retryAfter = failover.UpstreamRetryAfter
+		}
+		return point, retryAfter
+	}
+	if status := c.Writer.Status(); status < 200 || status >= 300 {
+		point.Detail = fmt.Sprintf("http_%d", status)
+		return point, intelligenceRetryAfter(recorder.Header().Get("Retry-After"), time.Now())
+	}
+	result := classifyIntelligenceStream(recorder.Body.String())
+	if err != nil {
+		// The gateway may return a read error after forwarding the deltas.
+		// Keep an incomplete-stream diagnostic even if those deltas spell 21.
+		if result.Detail == "stream_incomplete" || errors.Is(err, ErrOpenAIUpstreamStreamTruncated) || errors.Is(err, io.ErrUnexpectedEOF) {
+			point.Detail = "stream_incomplete"
+		}
+		return point, 0
+	}
+	return result, 0
 }
 
 func (s *ChannelMonitorIntelligence) tickAccounts() {

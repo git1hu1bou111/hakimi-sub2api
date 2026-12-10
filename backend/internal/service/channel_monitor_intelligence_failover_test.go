@@ -5,8 +5,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,14 +36,15 @@ func TestIntelligenceGroupFailoverLegacyBaseline(t *testing.T) {
 
 func TestIntelligenceGroupFailoverPinnedGateway(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		newOpenAIRejectedFieldTestResponse(200, `{"id":"resp_first","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"29"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`),
-		newOpenAIRejectedFieldTestResponse(200, `{"id":"resp_second","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"21"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`),
+		intelligenceTestStream(intelligenceTestCompleted("29")),
+		intelligenceTestStream(intelligenceTestCompleted("21")),
 	}}
 	svc := NewChannelMonitorIntelligence(nil, nil, nil, nil, nil, "http://127.0.0.1")
 	defer svc.Stop()
 	svc.accountTest = &AccountTestService{openaiGatewayService: newOpenAIRejectedFieldTestService(upstream)}
 	a, b := newOpenAIRejectedFieldTestAccount(), newOpenAIRejectedFieldTestAccount()
 	a.ID, b.ID = 1, 2
+	b.Extra["openai_passthrough"] = true
 	a.GroupIDs, b.GroupIDs = []int64{105}, []int64{105}
 	a.Credentials["api_key"], b.Credentials["api_key"] = "account-one-test-key", "account-two-test-key"
 	groupID := int64(105)
@@ -57,14 +60,106 @@ func TestIntelligenceGroupFailoverPinnedGateway(t *testing.T) {
 	require.Len(t, upstream.requests, 2)
 	require.Equal(t, "Bearer account-one-test-key", upstream.requests[0].Header.Get("Authorization"))
 	require.Equal(t, "Bearer account-two-test-key", upstream.requests[1].Header.Get("Authorization"))
-	for _, raw := range upstream.bodies {
+	for i, raw := range upstream.bodies {
+		req := upstream.requests[i]
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, "/v1/responses", req.URL.Path)
 		var body map[string]any
 		require.NoError(t, json.Unmarshal(raw, &body))
 		require.Equal(t, IntelligenceModel, body["model"])
 		require.Equal(t, map[string]any{"effort": "medium"}, body["reasoning"])
 		require.Equal(t, IntelligencePrompt, body["input"])
+		require.Equal(t, true, body["stream"])
+		require.Equal(t, false, body["store"])
+		require.Equal(t, []any{}, body["tools"])
+		require.Equal(t, "none", body["tool_choice"])
 	}
 	t.Log("MODIFIED input=account1:29,account2:21 result=green distinct_upstream_accounts=2")
+}
+
+func intelligenceTestStream(frames ...string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(strings.Join(frames, "\n\n") + "\n\n")),
+	}
+}
+
+func intelligenceTestCompleted(answer string) string {
+	return `data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + answer + `"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}`
+}
+
+func TestIntelligencePinnedAccountStream(t *testing.T) {
+	const delta2 = `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"2"}`
+	const delta1 = `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"1"}`
+	const textDone = `data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"21"}`
+	const completedWithoutOutput = `data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}`
+	const completedWithReasoning = `data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"21"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}`
+	const errorFrame = `event: error` + "\n" + `data: {"type":"error","code":"server_error","message":"private upstream detail"}`
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		status string
+	}{
+		{"complete_answer", []string{intelligenceTestCompleted("21")}, "green"},
+		{"complete_wrong_answer", []string{intelligenceTestCompleted("29")}, "yellow"},
+		{"empty_answer", []string{intelligenceTestCompleted("")}, "red"},
+		{"no_output", []string{completedWithoutOutput}, "red"},
+		{"reasoning_only", []string{completedWithReasoning}, "red"},
+		{"deltas_then_completion", []string{delta2, delta1, completedWithoutOutput}, "green"},
+		{"text_done_then_completion", []string{textDone, completedWithoutOutput}, "green"},
+		{"deltas_with_reasoning_only_snapshot", []string{delta2, delta1, completedWithReasoning}, "green"},
+		{"repeated_text_in_done_and_snapshot", []string{delta2, delta1, textDone, intelligenceTestCompleted("21")}, "green"},
+		{"final_answer_overrides_partial", []string{delta2, delta1, intelligenceTestCompleted("29")}, "yellow"},
+		{"eof_after_correct_text", []string{delta2, delta1, textDone}, "red"},
+		{"done_marker_without_completion", []string{delta2, delta1, "data: [DONE]"}, "red"},
+		{"error_after_correct_text", []string{delta2, delta1, errorFrame}, "red"},
+		{"incomplete_after_correct_text", []string{delta2, delta1, `data: {"type":"response.incomplete","response":{"status":"incomplete"}}`}, "red"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: intelligenceTestStream(tc.frames...)}
+			svc := NewChannelMonitorIntelligence(nil, nil, nil, nil, nil, "")
+			t.Cleanup(svc.Stop)
+			svc.accountTest = &AccountTestService{openaiGatewayService: newOpenAIRejectedFieldTestService(upstream)}
+			const model = "gpt-6.1-sol"
+			result, _ := svc.probeAccountWithKeyOnce(context.Background(), newOpenAIRejectedFieldTestAccount(), nil, model)
+			require.Equal(t, tc.status, result.Status, result.Detail)
+			if tc.name == "eof_after_correct_text" || tc.name == "done_marker_without_completion" {
+				require.Equal(t, "stream_incomplete", result.Detail)
+				require.True(t, intelligenceRetryable(result))
+			}
+			require.NotContains(t, result.Detail, "private upstream detail")
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(upstream.lastBody, &payload))
+			require.Equal(t, model, payload["model"])
+			require.Equal(t, true, payload["stream"])
+		})
+	}
+}
+
+func TestIntelligencePinnedAccountRetriesHTTP503(t *testing.T) {
+	busy := newOpenAIRejectedFieldTestResponse(http.StatusServiceUnavailable, `{"error":{"message":"private upstream detail"}}`)
+	busy.Header.Set("Retry-After", "1")
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{busy, intelligenceTestStream(intelligenceTestCompleted("21"))}}
+	svc := NewChannelMonitorIntelligence(nil, nil, nil, nil, nil, "")
+	t.Cleanup(svc.Stop)
+	svc.accountTest = &AccountTestService{openaiGatewayService: newOpenAIRejectedFieldTestService(upstream)}
+	account := newOpenAIRejectedFieldTestAccount()
+
+	var attempts []IntelligencePoint
+	point := intelligenceRetry(context.Background(), intelligenceRetryPolicy{attempts: 3, timeout: time.Second, budget: 3 * time.Second}, func(ctx context.Context) (IntelligencePoint, time.Duration) {
+		result, delay := svc.probeAccountWithKeyOnce(ctx, account, nil, IntelligenceModel)
+		if len(attempts) == 0 {
+			require.Equal(t, time.Second, delay)
+		}
+		attempts = append(attempts, result)
+		return result, delay
+	})
+	require.Len(t, attempts, 2)
+	require.Equal(t, "red", attempts[0].Status)
+	require.Equal(t, "http_503", attempts[0].Detail)
+	require.Equal(t, "green", point.Status)
+	require.Equal(t, "answer_21_after_retry_2", point.Detail)
 }
 
 func TestIntelligenceGroupFailover(t *testing.T) {
