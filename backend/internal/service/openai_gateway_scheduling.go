@@ -1775,6 +1775,11 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 	if err != nil || latest == nil {
 		return nil
 	}
+	return s.checkLoadedOpenAIAccountBeforeProfit(ctx, latest, groupID, platform, requestedModel, requireCompact, requiredCapability)
+}
+
+// Accept a fresh database row, including rows loaded in a batch by the monitor.
+func (s *OpenAIGatewayService) checkLoadedOpenAIAccountBeforeProfit(ctx context.Context, latest *Account, groupID *int64, platform, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
 	if !s.openAIAccountMatchesSchedulingGroup(latest, groupID) {
 		return nil
 	}

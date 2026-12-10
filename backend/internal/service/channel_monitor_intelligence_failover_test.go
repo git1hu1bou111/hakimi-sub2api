@@ -68,11 +68,15 @@ func TestIntelligenceGroupFailoverPinnedGateway(t *testing.T) {
 		require.NoError(t, json.Unmarshal(raw, &body))
 		require.Equal(t, IntelligenceModel, body["model"])
 		require.Equal(t, map[string]any{"effort": "medium"}, body["reasoning"])
-		require.Equal(t, IntelligencePrompt, body["input"])
+		require.Equal(t, []any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": IntelligencePrompt}},
+		}}, body["input"])
+		require.Equal(t, "text/event-stream", req.Header.Get("Accept"))
 		require.Equal(t, true, body["stream"])
 		require.Equal(t, false, body["store"])
-		require.Equal(t, []any{}, body["tools"])
-		require.Equal(t, "none", body["tool_choice"])
+		require.NotContains(t, body, "tools")
+		require.NotContains(t, body, "tool_choice")
 	}
 	t.Log("MODIFIED input=account1:29,account2:21 result=green distinct_upstream_accounts=2")
 }

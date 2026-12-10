@@ -24,7 +24,7 @@ const dateTime = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-di
 const point = (minutes: number, status: IntelligencePoint['status']): IntelligencePoint =>
   ({ checked_at: stamp(minutes), status, latency_ms: 1200 })
 const history = (points: IntelligencePoint[] = []): IntelligenceUptime => ({
-  model: 'gpt-6-astra', reasoning_effort: 'medium', interval_seconds: 60,
+  source: 'account', model: 'gpt-6.2-sol', reasoning_effort: 'medium', interval_seconds: 60,
   timeout_seconds: 90, status: 'unknown', points, bucket_seconds: 60,
 })
 
@@ -51,7 +51,24 @@ describe('V3 group answer buckets', () => {
       expect(slot.attributes('aria-label')).toBe(slot.attributes('title'))
     }
     expect(slots[2].attributes('title')).not.toBe(slots[3].attributes('title'))
+    expect(wrapper.text()).toContain('gpt-6.2-sol')
+    expect(wrapper.text()).toContain('来自账号检测')
     expect(wrapper.text()).toContain('每格 5 分钟')
+  })
+
+  it('keeps timed-out account checks ungraded on the 18-bar grid', async () => {
+    const timedOut = { ...point(88, 'red'), detail: 'timeout' }
+    const uptime = { ...history([timedOut]), checked_at: timedOut.checked_at, status: timedOut.status, answer_buckets: [] }
+    const wrapper = mount(ChannelMonitorV3Intelligence, { props: { uptime, window } })
+    expect(wrapper.get('[role="status"]').text()).toBe('检测超时')
+    const bars = wrapper.findAll('[role="img"]')
+    expect(bars).toHaveLength(18)
+    expect(bars.every(bar => bar.attributes('title')?.includes('无有效答案'))).toBe(true)
+
+    await wrapper.setProps({ uptime: { ...uptime, source: undefined, model: 'gpt-6-astra' } })
+    expect(wrapper.text()).not.toContain('来自账号检测')
+    await wrapper.setProps({ uptime: undefined })
+    expect(wrapper.get('[role="status"]').text()).toBe('暂无检测')
   })
 
   it('uses real minute points only for old responses and respects both edges of the window', async () => {

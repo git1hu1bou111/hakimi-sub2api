@@ -90,19 +90,23 @@ func (r *intelligenceRepository) AdminIDs(ctx context.Context) ([]int64, error) 
 
 func (r *intelligenceRepository) Latest(ctx context.Context, id int64) (*service.IntelligencePoint, error) {
 	var p service.IntelligencePoint
-	err := r.db.QueryRowContext(ctx, `SELECT checked_at,status,latency_ms,detail FROM channel_monitor_intelligence_history WHERE group_id=$1 ORDER BY checked_at DESC LIMIT 1`, id).Scan(&p.CheckedAt, &p.Status, &p.LatencyMs, &p.Detail)
+	err := r.db.QueryRowContext(ctx, `SELECT checked_at,status,latency_ms,detail FROM channel_monitor_account_group_results WHERE group_id=$1 AND model=$2 ORDER BY checked_at DESC LIMIT 1`, id, service.IntelligenceModel).Scan(&p.CheckedAt, &p.Status, &p.LatencyMs, &p.Detail)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	return &p, err
 }
 func (r *intelligenceRepository) Save(ctx context.Context, id int64, p service.IntelligencePoint) error {
-	_, err := r.db.ExecContext(ctx, `INSERT INTO channel_monitor_intelligence_history(group_id,checked_at,status,latency_ms,detail) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, id, p.CheckedAt, p.Status, p.LatencyMs, p.Detail)
+	_, err := r.db.ExecContext(ctx, `INSERT INTO channel_monitor_account_group_results(group_id,checked_at,status,latency_ms,detail,model) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, id, p.CheckedAt, p.Status, p.LatencyMs, p.Detail, service.IntelligenceModel)
 	return err
 }
 func (r *intelligenceRepository) Prune(ctx context.Context, before time.Time) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM channel_monitor_intelligence_history WHERE checked_at<$1`, before)
-	return err
+	for _, table := range []string{"channel_monitor_account_group_results", "channel_monitor_account_intelligence_history", "channel_monitor_intelligence_history"} {
+		if _, err := r.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE checked_at<$1", before); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (r *intelligenceRepository) History(ctx context.Context, ids []int64, start, end time.Time, bucket time.Duration) (map[int64][]service.IntelligencePoint, error) {
 	// One representative per chart bucket: worst result wins, while checked_at
@@ -113,9 +117,9 @@ func (r *intelligenceRepository) History(ctx context.Context, ids []int64, start
 			CASE WHEN BOOL_OR(status='red' AND detail='timeout') THEN 'timeout'
 				WHEN BOOL_OR(status='red' AND detail='unavailable') THEN 'unavailable'
 				ELSE '' END
-		FROM channel_monitor_intelligence_history WHERE group_id=ANY($1) AND checked_at>=$2 AND checked_at<$3
+		FROM channel_monitor_account_group_results WHERE group_id=ANY($1) AND checked_at>=$2 AND checked_at<$3 AND model=$5
 		GROUP BY group_id,FLOOR(EXTRACT(EPOCH FROM checked_at)/$4) ORDER BY group_id,MAX(checked_at)`,
-		pq.Array(ids), start, end, int64(bucket.Seconds()))
+		pq.Array(ids), start, end, int64(bucket.Seconds()), service.IntelligenceModel)
 	if err != nil {
 		return nil, err
 	}
@@ -157,10 +161,10 @@ func (r *intelligenceRepository) AnswerBuckets(ctx context.Context, ids []int64,
 	bin := channelMonitorV2BucketExpr(filter, "checked_at")
 	rows, err := r.db.QueryContext(ctx, `SELECT group_id, `+bin+` AS bucket_start,
 		COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow')
-		FROM channel_monitor_intelligence_history
-		WHERE group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow')
+		FROM channel_monitor_account_group_results
+		WHERE model=$5 AND group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow')
 		GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start`,
-		fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds())), pq.Array(missing), filter.Start, filter.End)
+		fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds())), pq.Array(missing), filter.Start, filter.End, service.IntelligenceModel)
 	if err != nil {
 		return nil, err
 	}

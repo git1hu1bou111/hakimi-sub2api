@@ -173,8 +173,8 @@ func (intelligenceErrorReader) Close() error             { return nil }
 
 func TestIntelligenceRetryPolicyContract(t *testing.T) {
 	require.Equal(t, 3, IntelligenceMaxAttempts)
-	require.Equal(t, 90*time.Second, IntelligenceTimeout)
-	require.Equal(t, 95*time.Second, IntelligenceProbeBudget)
+	require.Equal(t, 180*time.Second, IntelligenceTimeout)
+	require.Equal(t, 185*time.Second, IntelligenceProbeBudget)
 	require.Greater(t, IntelligenceProbeBudget, IntelligenceInterval)
 	require.Equal(t, 60, IntelligenceSlots)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -182,10 +182,23 @@ func TestIntelligenceRetryPolicyContract(t *testing.T) {
 		header string
 		want   time.Duration
 	}{
-		{"2", 2 * time.Second}, {"120", IntelligenceProbeBudget}, {"9223372036854775807", IntelligenceProbeBudget},
+		{"2", 2 * time.Second}, {"120", 120 * time.Second}, {"200", IntelligenceProbeBudget}, {"9223372036854775807", IntelligenceProbeBudget},
 		{"-1", 0}, {"invalid", 0}, {now.Add(3 * time.Second).Format(http.TimeFormat), 3 * time.Second},
 		{now.Add(-time.Second).Format(http.TimeFormat), 0},
 	} {
 		require.Equal(t, tc.want, intelligenceRetryAfter(tc.header, now), tc.header)
 	}
+}
+
+func TestIntelligenceDoesNotRetryFullTimeoutWithOnlyGraceRemaining(t *testing.T) {
+	const attempt = 30 * time.Millisecond
+	policy := intelligenceRetryPolicy{attempts: 3, timeout: attempt, budget: attempt + 10*time.Millisecond}
+	calls := 0
+	result := intelligenceRetry(context.Background(), policy, func(ctx context.Context) (IntelligencePoint, time.Duration) {
+		calls++
+		<-ctx.Done()
+		return IntelligencePoint{Status: "red", Detail: "timeout"}, 0
+	})
+	require.Equal(t, 1, calls)
+	require.Equal(t, "timeout", result.Detail)
 }

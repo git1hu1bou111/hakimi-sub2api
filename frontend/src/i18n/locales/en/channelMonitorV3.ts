@@ -4,7 +4,7 @@ export default {
     title: 'Channel status',
     intelligence: {
       title: 'Intelligence status',
-      interval: 'Checked every minute',
+      accountSource: 'From account checks',
       window: 'Last {count} min · 1 min per bar',
       noData: 'Waiting for a check',
       legend: '21 green · other answers yellow · errors and gaps hidden',

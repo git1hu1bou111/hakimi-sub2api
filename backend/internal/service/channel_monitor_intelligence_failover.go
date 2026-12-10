@@ -3,7 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
-	"log/slog"
+
 	"time"
 )
 
@@ -97,64 +97,4 @@ func intelligenceAccountInGroup(account *Account, groupID int64) bool {
 		}
 	}
 	return false
-}
-
-func (s *ChannelMonitorIntelligence) probeGroupAccounts(ctx context.Context, group IntelligenceGroup) (IntelligencePoint, bool) {
-	if s.accountTest == nil || s.accountTest.accountRepo == nil || s.accountTest.openaiGatewayService == nil || s.keys == nil {
-		return IntelligencePoint{}, false
-	}
-	credential, err := s.resolveKey(ctx, group)
-	if err != nil {
-		slog.Warn("intelligence group sweep: credential unavailable", "group_id", group.ID)
-		return IntelligencePoint{}, false
-	}
-	key, err := s.keys.apiKeyRepo.GetByKey(ctx, credential)
-	if err != nil || key == nil || key.GroupID == nil || *key.GroupID != group.ID || key.Group == nil || key.Group.Platform != PlatformOpenAI {
-		return IntelligencePoint{}, false
-	}
-	// Query the same group's schedulable pool, preserving group/account priority.
-	// Never route through a fallback group or randomly reselect a failed account.
-	accounts, err := s.accountTest.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, group.ID, PlatformOpenAI)
-	if err != nil {
-		slog.Warn("intelligence group sweep: list failed", "group_id", group.ID)
-		return IntelligencePoint{}, false
-	}
-	gateway := s.accountTest.openaiGatewayService
-	eligible := make([]Account, 0, len(accounts))
-	for i := range accounts {
-		if !intelligenceAccountInGroup(&accounts[i], group.ID) {
-			continue
-		}
-		fresh := gateway.recheckSelectedOpenAIAccountFromDB(ctx, &accounts[i], &group.ID, PlatformOpenAI, IntelligenceModel, false, "")
-		if intelligenceAccountInGroup(fresh, group.ID) {
-			eligible = append(eligible, *fresh)
-		}
-	}
-	state, _ := s.groupSweeps.LoadOrStore(group.ID, &intelligenceGroupSweep{})
-	sweep := state.(*intelligenceGroupSweep)
-	point, complete := sweep.run(ctx, eligible, IntelligenceTimeout, func(attempt context.Context, account *Account) IntelligencePoint {
-		fresh, err := s.accountTest.accountRepo.GetByID(attempt, account.ID)
-		if err != nil || !intelligenceAccountInGroup(fresh, group.ID) {
-			return IntelligencePoint{Status: "unknown"}
-		}
-		fresh = gateway.recheckSelectedOpenAIAccountFromDB(attempt, fresh, &group.ID, PlatformOpenAI, IntelligenceModel, false, "")
-		if !intelligenceAccountInGroup(fresh, group.ID) {
-			return IntelligencePoint{Status: "unknown"}
-		}
-		if gateway.concurrencyService != nil {
-			slot, err := gateway.concurrencyService.AcquireAccountSlot(attempt, fresh.ID, fresh.Concurrency)
-			if err != nil || slot == nil || !slot.Acquired {
-				return IntelligencePoint{Status: "unknown"}
-			}
-			defer slot.ReleaseFunc()
-		}
-		result, _ := s.probeAccountWithKeyOnce(attempt, fresh, key, IntelligenceModel)
-		slog.Info("intelligence group sweep: account result", "group_id", group.ID, "account_id", fresh.ID, "status", result.Status, "detail", result.Detail)
-		return result
-	})
-	if complete {
-		s.groupSweeps.Delete(group.ID)
-		slog.Info("intelligence group sweep: completed", "group_id", group.ID, "status", point.Status, "detail", point.Detail)
-	}
-	return point, complete
 }

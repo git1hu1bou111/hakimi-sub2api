@@ -4,11 +4,13 @@
       <span class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ t('channelMonitorV3.intelligence.title') }}</span>
       <span class="inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 dark:text-gray-300" role="status">
         <i v-if="colors[latest.status]" class="h-2 w-2 rounded-full" :class="colors[latest.status]" aria-hidden="true" />
-        {{ t(labels[latest.status]) }}
+        {{ t(statusLabel) }}
       </span>
     </div>
     <p class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
-      <template v-if="uptime">{{ uptime.model }} · {{ uptime.reasoning_effort }} · {{ t('channelMonitorV3.intelligence.interval') }} · </template>{{ slotDuration }}
+      <template v-if="uptime">{{ uptime.model }} · {{ uptime.reasoning_effort }} · </template>
+      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
+      {{ slotDuration }}
     </p>
     <div class="v3-timeline-bars mt-2">
       <span v-for="(bar, index) in bars" :key="bar.start" role="img"
@@ -75,6 +77,14 @@ const latest = computed<{ at?: number; status: IntelligenceStatus }>(() => {
   }
   if (!Number.isFinite(at)) return { status: 'unknown' }
   return { at, status: uptime?.status === 'stale' || Date.now() - at > 3 * minuteMs ? 'stale' : status }
+})
+
+const statusLabel = computed(() => {
+  const { at, status } = latest.value
+  if (status === 'red' && props.uptime?.points.some(p =>
+    p.status === 'red' && p.detail === 'timeout' && Date.parse(p.checked_at) === at,
+  )) return 'channelMonitorV3.intelligence.timeout'
+  return labels[status]
 })
 
 type AnswerState = 'green' | 'yellow' | 'unknown'

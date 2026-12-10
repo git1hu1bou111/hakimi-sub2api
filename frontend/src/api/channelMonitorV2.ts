@@ -184,6 +184,7 @@ export interface IntelligencePoint {
   detail?: string
 }
 export interface IntelligenceUptime {
+  source?: 'account'
   model: string
   reasoning_effort: string
   interval_seconds: number

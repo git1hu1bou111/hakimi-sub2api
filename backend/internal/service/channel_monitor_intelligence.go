@@ -22,13 +22,12 @@ import (
 )
 
 const (
-	IntelligenceModel    = "gpt-6-astra"
+	IntelligenceModel    = "gpt-6.2-sol"
 	IntelligenceInterval = 60 * time.Second
-	IntelligenceTimeout  = 90 * time.Second
-	// Retries share one budget. A single attempt may take up to 90s because slow
-	// upstreams (e.g. gpt-6-astra) often need 30-60s; the budget also leaves room
-	// for fast-failure retries. A slow probe may skip the next minute's slot.
-	IntelligenceProbeBudget = 95 * time.Second
+	IntelligenceTimeout  = 180 * time.Second
+	// A 6.2 probe can take more than two minutes before the first event.
+	// Fast transport failures may retry within a single shared budget.
+	IntelligenceProbeBudget = IntelligenceTimeout + 5*time.Second
 	IntelligenceMaxAttempts = 3
 	IntelligenceSlots       = 60
 	// A single round cannot promise one-minute coverage beyond this capacity.
@@ -43,7 +42,7 @@ const (
 // IntelligenceModels lists the models probed for each account. The account page
 // renders one row per model; an account that belongs to several groups is
 // probed once per model, not once per group.
-var IntelligenceModels = []string{IntelligenceModel, "gpt-6.1-sol"}
+var IntelligenceModels = []string{IntelligenceModel, "gpt-6.2-astra"}
 
 type IntelligencePoint struct {
 	CheckedAt time.Time `json:"checked_at"`
@@ -59,6 +58,7 @@ type IntelligenceAnswerBucket struct {
 }
 
 type IntelligenceUptime struct {
+	Source             string              `json:"source,omitempty"`
 	Model              string              `json:"model"`
 	ReasoningEffort    string              `json:"reasoning_effort"`
 	IntervalSeconds    int                 `json:"interval_seconds"`
@@ -96,21 +96,23 @@ type IntelligenceRepository interface {
 // This worker is separate from the retired V1 probes and passive V2 scorer.
 // Reads never trigger paid requests, and only configured OpenAI groups run.
 type ChannelMonitorIntelligence struct {
-	repo        IntelligenceRepository
-	v2          ChannelMonitorV2Repository
-	keys        *APIKeyService
-	settings    channelMonitorRuntimeReader
-	db          *sql.DB
-	endpoint    string
-	client      *http.Client
-	owner       string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	startOnce   sync.Once
-	stopOnce    sync.Once
-	accountTest *AccountTestService
-	groupSweeps sync.Map // group ID -> *intelligenceGroupSweep
+	repo            IntelligenceRepository
+	v2              ChannelMonitorV2Repository
+	keys            *APIKeyService
+	settings        channelMonitorRuntimeReader
+	db              *sql.DB
+	endpoint        string
+	client          *http.Client
+	owner           string
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	startOnce       sync.Once
+	stopOnce        sync.Once
+	accountTest     *AccountTestService
+	accountMu       sync.Mutex
+	runningAccounts map[int64]bool
+	accountCursor   int64
 
 	groupMu             sync.Mutex
 	runningGroups       map[int64]bool
@@ -121,8 +123,8 @@ func NewChannelMonitorIntelligence(repo IntelligenceRepository, v2 ChannelMonito
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ChannelMonitorIntelligence{
 		repo: repo, v2: v2, keys: keys, settings: settings, db: db,
-		runningGroups: make(map[int64]bool),
-		endpoint:      strings.TrimRight(endpoint, "/") + "/v1/responses",
+		runningGroups: make(map[int64]bool), runningAccounts: make(map[int64]bool),
+		endpoint: strings.TrimRight(endpoint, "/") + "/v1/responses",
 		client: &http.Client{
 			Timeout: IntelligenceTimeout,
 			// Never forward a group credential through an HTTP redirect.
@@ -175,34 +177,37 @@ func (s *ChannelMonitorIntelligence) Stop() {
 	s.stopOnce.Do(func() { s.cancel(); s.wg.Wait(); s.client.CloseIdleConnections() })
 }
 
+func (s *ChannelMonitorIntelligence) monitoredGroups(ctx context.Context) ([]IntelligenceGroup, error) {
+	if s.v2 == nil {
+		return nil, nil
+	}
+	cfg, err := s.v2.GetConfig(ctx)
+	if err != nil || cfg == nil || !cfg.Enabled {
+		return nil, err
+	}
+	for _, p := range cfg.Platforms {
+		if p.Platform == PlatformOpenAI && p.Enabled {
+			return s.repo.ListGroups(ctx, cfg.GroupIDs)
+		}
+	}
+	return nil, nil
+}
+
 func (s *ChannelMonitorIntelligence) tick() {
 	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	defer cancel()
 	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(ctx).PassiveAggregationAllowed() {
 		return
 	}
-	cfg, err := s.v2.GetConfig(ctx)
-	if err != nil || cfg == nil || !cfg.Enabled {
-		return
-	}
-	enabled := false
-	for _, p := range cfg.Platforms {
-		if p.Platform == PlatformOpenAI && p.Enabled {
-			enabled = true
-		}
-	}
-	if !enabled {
-		return
-	}
-	groups, err := s.repo.ListGroups(ctx, cfg.GroupIDs)
+	groups, err := s.monitoredGroups(ctx)
 	if err != nil {
 		slog.Warn("intelligence monitor: list groups failed")
 		return
 	}
-	round := time.Now().UTC()
-	s.dispatchGroups(groups, round, s.runGroup)
-	if round.Minute() == 0 {
-		if err := s.repo.Prune(ctx, round.Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
+	now := time.Now().UTC()
+	s.dispatchGroups(groups, now, s.aggregateGroup)
+	if now.Minute() == 0 {
+		if err := s.repo.Prune(ctx, now.Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
 			slog.Warn("intelligence monitor: history cleanup failed")
 		}
 	}
@@ -241,12 +246,6 @@ func (s *ChannelMonitorIntelligence) dispatchGroups(groups []IntelligenceGroup, 
 			run(group, round)
 		}()
 	}
-}
-
-func (s *ChannelMonitorIntelligence) runGroup(group IntelligenceGroup, round time.Time) {
-	ctx, cancel := context.WithTimeout(s.ctx, IntelligenceProbeBudget)
-	defer cancel()
-	s.checkGroup(ctx, group, round, s.probeGroupAccounts)
 }
 
 func (s *ChannelMonitorIntelligence) checkGroup(ctx context.Context, group IntelligenceGroup, round time.Time, probe func(context.Context, IntelligenceGroup) (IntelligencePoint, bool)) {
@@ -355,6 +354,7 @@ func intelligenceRetry(parent context.Context, policy intelligenceRetryPolicy, p
 		attempts++
 		attemptCtx, done := context.WithTimeout(ctx, policy.timeout)
 		result, retryAfter := probe(attemptCtx)
+		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
 		done()
 		point.Status, point.Detail = result.Status, result.Detail
 		if attempts == policy.attempts || ctx.Err() != nil || !intelligenceRetryable(result) {
@@ -365,8 +365,13 @@ func intelligenceRetry(parent context.Context, policy intelligenceRetryPolicy, p
 			delay = retryAfter
 		}
 		// Respect Retry-After, but never sleep beyond the round budget.
-		if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
-			break
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline) - delay
+			// A request that already used its full timeout needs another
+			// complete attempt. Do not send another paid probe for a few seconds.
+			if remaining <= 0 || (attemptTimedOut && remaining < policy.timeout) {
+				break
+			}
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -524,15 +529,20 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Cont
 		return point, 0
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"model": model, "input": IntelligencePrompt,
+		"model": model,
+		"input": []map[string]any{{
+			"type": "message", "role": "user",
+			"content": []map[string]string{{"type": "input_text", "text": IntelligencePrompt}},
+		}},
 		"reasoning": map[string]string{"effort": "medium"},
-		"stream":    true, "store": false, "tools": []any{}, "tool_choice": "none",
+		"stream":    true, "store": false,
 	})
 	recorder := &intelligenceStreamRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	c, _ := gin.CreateTestContext(recorder)
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload)).WithContext(ctx)
 	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Accept", "text/event-stream")
 	c.Request.Header.Set("User-Agent", "sub2api-intelligence-uptime/1.0")
 	if key != nil {
 		c.Set("api_key", key)
@@ -578,114 +588,6 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Cont
 	return result, 0
 }
 
-func (s *ChannelMonitorIntelligence) tickAccounts() {
-	if s.db == nil || s.accountTest == nil || s.settings == nil ||
-		!s.settings.GetChannelMonitorRuntime(s.ctx).PassiveAggregationAllowed() {
-		return
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, IntelligenceProbeBudget+10*time.Second)
-	defer cancel()
-	release, acquired := tryAcquireSingletonLeaderLock(ctx, nil, s.db, "channel-monitor-account-intelligence", s.owner, 2*time.Minute)
-	if !acquired {
-		return
-	}
-	if release != nil {
-		defer release()
-	}
-	// Oldest due account first. Limit one round to its actual concurrency budget
-	// so slow requests do not spill into the next cycle. Groups only decide which
-	// accounts participate; the probe itself runs once per account and model.
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id, MAX(h.checked_at) AS last_check
-		FROM accounts a JOIN account_groups ag ON ag.account_id=a.id
-		JOIN groups g ON g.id=ag.group_id AND g.deleted_at IS NULL AND g.platform='openai'
-			AND g.status='active' AND g.account_intelligence_enabled=TRUE
-		LEFT JOIN LATERAL (SELECT MAX(checked_at) checked_at FROM channel_monitor_account_intelligence_history
-			WHERE account_id=a.id) h ON TRUE
-		WHERE a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
-		GROUP BY a.id HAVING MAX(h.checked_at) IS NULL OR MAX(h.checked_at)<$1
-		ORDER BY MAX(h.checked_at) NULLS FIRST, a.id
-		LIMIT $2`, time.Now().UTC().Truncate(IntelligenceInterval), accountIntelligenceConcurrency)
-	if err != nil {
-		slog.Warn("account intelligence: select failed", "error", err)
-		return
-	}
-	type target struct {
-		id int64
-	}
-	var targets []target
-	for rows.Next() {
-		var target target
-		var last sql.NullTime
-		if err := rows.Scan(&target.id, &last); err != nil {
-			slog.Warn("account intelligence: scan failed", "error", err)
-			rows.Close()
-			return
-		}
-		targets = append(targets, target)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		slog.Warn("account intelligence: rows failed", "error", err)
-		return
-	}
-	rows.Close()
-	var wg sync.WaitGroup
-	for _, item := range targets {
-		wg.Add(1)
-		go func(target target) {
-			defer wg.Done()
-			account, err := s.accountTest.accountRepo.GetByID(ctx, target.id)
-			if err != nil || account == nil || account.Platform != PlatformOpenAI || !account.IsActive() {
-				return
-			}
-			// Probe every configured model once for this account. The account may
-			// belong to several groups; groups no longer multiply the probes.
-			type modelPoint struct {
-				model string
-				point IntelligencePoint
-			}
-			var mu sync.Mutex
-			results := make([]modelPoint, 0, len(IntelligenceModels))
-			var modelWG sync.WaitGroup
-			for _, model := range IntelligenceModels {
-				if !account.IsModelSupported(model) {
-					continue
-				}
-				modelWG.Add(1)
-				go func(model string) {
-					defer modelWG.Done()
-					point := intelligenceRetry(ctx, intelligenceRetryPolicy{attempts: IntelligenceMaxAttempts, timeout: IntelligenceTimeout,
-						budget: IntelligenceProbeBudget, backoff: time.Second}, func(attempt context.Context) (IntelligencePoint, time.Duration) {
-						return s.probeAccountWithKeyOnce(attempt, account, nil, model)
-					})
-					if s.ctx.Err() != nil {
-						return
-					}
-					mu.Lock()
-					results = append(results, modelPoint{model: model, point: point})
-					mu.Unlock()
-				}(model)
-			}
-			modelWG.Wait()
-			if len(results) == 0 {
-				return
-			}
-			saveCtx, done := context.WithTimeout(s.ctx, 5*time.Second)
-			defer done()
-			for _, result := range results {
-				_, err := s.db.ExecContext(saveCtx, `INSERT INTO channel_monitor_account_intelligence_history(account_id,model,checked_at,status,latency_ms,detail)
-					VALUES($1,$2,$3,$4,$5,$6)
-					ON CONFLICT DO NOTHING`, target.id, result.model, result.point.CheckedAt, result.point.Status, result.point.LatencyMs, result.point.Detail)
-				if err != nil {
-					slog.Warn("account intelligence: save failed", "account_id", target.id, "model", result.model, "error", err)
-				}
-			}
-		}(item)
-	}
-	wg.Wait()
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM channel_monitor_account_intelligence_history WHERE checked_at<$1`, time.Now().Add(-30*24*time.Hour))
-}
-
 type AccountIntelligenceView struct {
 	AccountID int64              `json:"account_id"`
 	Model     string             `json:"model"`
@@ -699,26 +601,39 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	if len(ids) == 0 {
 		return out, nil
 	}
-	// Only accounts that belong to an account-intelligence-enabled OpenAI group
-	// participate. Views are seeded for every model so the page renders one row
-	// per model even before a probe for that model has landed.
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.id FROM accounts a
-		JOIN account_groups ag ON ag.account_id=a.id
-		JOIN groups g ON g.id=ag.group_id AND g.deleted_at IS NULL AND g.platform='openai'
-			AND g.status='active' AND g.account_intelligence_enabled=TRUE
-		WHERE a.id=ANY($1) AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
-		ORDER BY a.id`, pq.Array(ids))
+	// Channel-only members expose their shared Sol sample in the admin view.
+	// The independent account switch also enables the Astra row.
+	groups, err := s.monitoredGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	channels := make([]int64, 0, len(groups))
+	for _, g := range groups {
+		channels = append(channels, g.ID)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id,bool_or(g.account_intelligence_enabled) FROM accounts a
+        JOIN account_groups ag ON ag.account_id=a.id
+        JOIN groups g ON g.id=ag.group_id AND g.deleted_at IS NULL AND g.platform='openai'
+            AND g.status='active' AND (g.account_intelligence_enabled OR g.id=ANY($2))
+        WHERE a.id=ANY($1) AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
+        GROUP BY a.id HAVING bool_or(g.account_intelligence_enabled) OR EXISTS (
+            SELECT 1 FROM channel_monitor_account_intelligence_history h WHERE h.account_id=a.id
+            AND h.model=$3 AND h.checked_at>=GREATEST($4,min(ag.created_at)))
+        ORDER BY a.id`, pq.Array(ids), pq.Array(channels), IntelligenceModel, start)
 	if err != nil {
 		return nil, err
 	}
 	var accountIDs []int64
+	allModels := make(map[int64]bool)
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var all bool
+		if err := rows.Scan(&id, &all); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		accountIDs = append(accountIDs, id)
+		allModels[id] = all
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -727,11 +642,15 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	rows.Close()
 	index := make(map[[2]any]int, len(accountIDs)*len(IntelligenceModels))
 	for _, id := range accountIDs {
-		for _, model := range IntelligenceModels {
+		models := IntelligenceModels
+		if !allModels[id] {
+			models = models[:1]
+		}
+		for _, model := range models {
 			index[[2]any{id, model}] = len(out)
 			out = append(out, AccountIntelligenceView{AccountID: id, Model: model, Uptime: IntelligenceUptime{
-				Model: model, ReasoningEffort: "medium", IntervalSeconds: 60, TimeoutSeconds: 90,
-				RetryMaxAttempts: IntelligenceMaxAttempts, RetryBudgetSeconds: 95, Status: "unknown",
+				Model: model, ReasoningEffort: "medium", IntervalSeconds: int(IntelligenceInterval.Seconds()), TimeoutSeconds: int(IntelligenceTimeout.Seconds()),
+				RetryMaxAttempts: IntelligenceMaxAttempts, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()), Status: "unknown",
 				Points: []IntelligencePoint{}, WindowStart: start, BucketSeconds: 60, WindowPoints: IntelligenceSlots,
 			}})
 		}
@@ -828,9 +747,9 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 			history = []IntelligencePoint{}
 		}
 		view := &IntelligenceUptime{
-			Model: IntelligenceModel, ReasoningEffort: "medium", IntervalSeconds: int(IntelligenceInterval.Seconds()),
+			Source: "account", Model: IntelligenceModel, ReasoningEffort: "medium", IntervalSeconds: int(IntelligenceInterval.Seconds()),
 			TimeoutSeconds: int(IntelligenceTimeout.Seconds()), Status: "unknown", Points: history,
-			RetryMaxAttempts: 1, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()), // one attempt per account, then switch
+			RetryMaxAttempts: IntelligenceMaxAttempts, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()),
 			WindowStart: start, BucketSeconds: int(IntelligenceInterval.Seconds()), WindowPoints: IntelligenceSlots,
 			AnswerBuckets: answers[*row.GroupID],
 		}

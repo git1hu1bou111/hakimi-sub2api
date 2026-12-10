@@ -1607,6 +1607,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		// compact 上游是 unary JSON 协议：API-key 账号也显式声明 Accept，
 		// 避免 OpenAI 兼容网关按 SSE 返回（#3777 期望行为 4）。
 		req.Header.Set("accept", "application/json")
+	} else if isStream && ctx.Value(intelligenceProbeDeadlineKey{}) == true {
+		req.Header.Set("Accept", "text/event-stream")
 	}
 
 	// Apply custom User-Agent if configured

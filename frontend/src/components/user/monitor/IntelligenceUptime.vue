@@ -8,7 +8,9 @@
       </span>
     </div>
     <div v-if="!compact" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
-      {{ uptime?.model ?? 'gpt-6-astra' }} · {{ uptime?.reasoning_effort ?? 'medium' }} · {{ t('channelMonitorV3.intelligence.interval') }} · {{ t('channelMonitorV3.intelligence.window', { count: groupMinutes }) }}
+      <template v-if="uptime">{{ uptime.model }} · {{ uptime.reasoning_effort }} · </template>
+      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
+      {{ t('channelMonitorV3.intelligence.window', { count: groupMinutes }) }}
     </div>
     <div v-if="bars.length" class="mt-2 grid h-5" :class="bars.length > 30 ? 'gap-px' : 'gap-[3px]'" :style="{ gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))` }">
       <span v-for="(bar, index) in bars" :key="bar.at"

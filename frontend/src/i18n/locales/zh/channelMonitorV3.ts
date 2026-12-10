@@ -4,7 +4,7 @@ export default {
     title: '渠道状态',
     intelligence: {
       title: '降智状态',
-      interval: '每分钟检测',
+      accountSource: '来自账号检测',
       window: '近 {count} 分钟 · 每格 1 分钟',
       noData: '等待检测',
       legend: '21 绿 · 其他答案黄 · 隐藏错误和空白',

@@ -17,9 +17,9 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	defer db.Close()
 
 	now := time.Now().UTC().Truncate(time.Minute)
-	enabled := sqlmock.NewRows([]string{"id"}).AddRow(int64(7)).AddRow(int64(8))
-	mock.ExpectQuery(`SELECT DISTINCT a\.id`).
-		WithArgs(sqlmock.AnyArg()).
+	enabled := sqlmock.NewRows([]string{"id", "all"}).AddRow(int64(7), true).AddRow(int64(8), true)
+	mock.ExpectQuery(`SELECT a\.id,bool_or`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), IntelligenceModel, sqlmock.AnyArg()).
 		WillReturnRows(enabled)
 	history := sqlmock.NewRows([]string{"account_id", "model", "checked_at", "status", "latency_ms"}).
 		AddRow(int64(8), IntelligenceModel, now.Add(-time.Minute), "yellow", int64(1200)).
@@ -38,7 +38,7 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	require.Equal(t, IntelligenceModel, views[0].Model)
 	require.Equal(t, "unknown", views[0].Uptime.Status)
 	require.Empty(t, views[0].Uptime.Points)
-	require.Equal(t, "gpt-6.1-sol", views[1].Model)
+	require.Equal(t, "gpt-6.2-astra", views[1].Model)
 	require.Equal(t, "unknown", views[1].Uptime.Status)
 
 	require.Equal(t, int64(8), views[2].AccountID)
@@ -46,6 +46,6 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	require.Equal(t, "red", views[2].Uptime.Status)
 	require.Len(t, views[2].Uptime.Points, 1)
 	require.Equal(t, "yellow", views[2].Uptime.Points[0].Status)
-	require.Equal(t, "gpt-6.1-sol", views[3].Model)
+	require.Equal(t, "gpt-6.2-astra", views[3].Model)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

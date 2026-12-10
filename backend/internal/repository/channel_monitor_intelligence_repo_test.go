@@ -18,8 +18,8 @@ func TestIntelligenceHistoryProjectsOnlyPublicFailureReasons(t *testing.T) {
 	defer db.Close()
 	now := time.Now().UTC().Truncate(time.Minute)
 	// The public history must never select raw account-specific probe details.
-	mock.ExpectQuery("CASE WHEN BOOL_OR\\(status='red' AND detail='timeout'\\) THEN 'timeout' WHEN BOOL_OR\\(status='red' AND detail='unavailable'\\) THEN 'unavailable' ELSE '' END FROM channel_monitor_intelligence_history").
-		WithArgs("{4}", now, now.Add(time.Hour), int64(60)).
+	mock.ExpectQuery("CASE WHEN BOOL_OR\\(status='red' AND detail='timeout'\\) THEN 'timeout' WHEN BOOL_OR\\(status='red' AND detail='unavailable'\\) THEN 'unavailable' ELSE '' END FROM channel_monitor_account_group_results").
+		WithArgs("{4}", now, now.Add(time.Hour), int64(60), service.IntelligenceModel).
 		WillReturnRows(sqlmock.NewRows([]string{"group_id", "checked_at", "status", "latency_ms", "detail"}).
 			AddRow(4, now, "red", 95000, "timeout").
 			AddRow(4, now.Add(time.Minute), "green", 2000, ""))
@@ -51,11 +51,11 @@ func TestIntelligenceAnswerBucketsCountScoredResultsOnMatrixGrid(t *testing.T) {
 			}
 			filter := service.ChannelMonitorV2Filter{Start: start, End: start.Add(18 * test.bucket), Bucket: test.bucket, TrailingMinutes: test.trailing}
 			query := "SELECT group_id, date_bin($1::interval,checked_at,TIMESTAMPTZ '" + test.origin + "') AS bucket_start, " +
-				"COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow') FROM channel_monitor_intelligence_history " +
-				"WHERE group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow') " +
+				"COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow') FROM channel_monitor_account_group_results " +
+				"WHERE model=$5 AND group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow') " +
 				"GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start"
 			mock.ExpectQuery(regexp.QuoteMeta(query)).
-				WithArgs(fmt.Sprintf("%d seconds", int(test.bucket.Seconds())), "{4,5}", start, filter.End).
+				WithArgs(fmt.Sprintf("%d seconds", int(test.bucket.Seconds())), "{4,5}", start, filter.End, service.IntelligenceModel).
 				WillReturnRows(sqlmock.NewRows([]string{"group_id", "bucket_start", "passed", "failed"}).
 					AddRow(4, start, 3, 1).AddRow(4, start.Add(2*test.bucket), 0, 2))
 			repo := NewIntelligenceRepository(db)
