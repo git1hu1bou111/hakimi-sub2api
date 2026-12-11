@@ -45,7 +45,9 @@ func TestFingerprintTimeoutRetriesOnlyOutstandingQuestion(t *testing.T) {
 			require.Equal(t, "two", replies[1].Text)
 		} else {
 			require.Equal(t, map[string]int{"one": 1, "two": 2, "three": 1}, calls)
-			require.Empty(t, replies)
+			require.Len(t, replies, 2)
+			require.Equal(t, "one", replies[0].Text)
+			require.Equal(t, "three", replies[1].Text)
 			require.Equal(t, "red", issue.Status)
 			require.Equal(t, "timeout_after_retry_2", issue.Detail)
 		}

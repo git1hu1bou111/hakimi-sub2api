@@ -53,7 +53,7 @@ func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, acc
 		})
 		return answer, point, delay
 	})
-	if problem.Status != "" {
+	if len(outputs) == 0 {
 		problem.LatencyMs = int(time.Since(start).Milliseconds())
 		return problem
 	}
@@ -65,7 +65,11 @@ func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, acc
 	case fingerprint.Fail:
 		status = "yellow"
 	}
-	return IntelligencePoint{Status: status, Detail: verdict.Reason, LatencyMs: int(time.Since(start).Milliseconds())}
+	detail := verdict.Reason
+	if verdict.Prediction != "" {
+		detail += ":" + verdict.Prediction
+	}
+	return IntelligencePoint{Status: status, Detail: detail, LatencyMs: int(time.Since(start).Milliseconds())}
 }
 
 // Retry only the outstanding challenge. Each accepted reply is used exactly once.
@@ -93,10 +97,17 @@ func collectFingerprint(ctx context.Context, questions []lmfpd.Challenge, policy
 		}()
 	}
 	pending.Wait()
-	for _, p := range problems {
+	// Keep successful answers in challenge order even if a sibling exhausted its retries.
+	valid := outputs[:0]
+	var issue IntelligencePoint
+	for i, p := range problems {
 		if p.Status != "" {
-			return nil, p
+			if issue.Status == "" {
+				issue = p
+			}
+			continue
 		}
+		valid = append(valid, outputs[i])
 	}
-	return outputs, IntelligencePoint{}
+	return valid, issue
 }

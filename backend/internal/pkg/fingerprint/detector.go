@@ -29,7 +29,6 @@ var compressed []byte
 const Pass = "pass"
 const Fail = "fail"
 const Unknown = "unknown"
-const minConfidence = 0.90
 
 type Verdict struct {
 	Status     string   `json:"status"`
@@ -107,7 +106,7 @@ func (b *Bank) Score(id string, outputs []lmfpd.Output) Verdict {
 	if err != nil {
 		return Verdict{Status: Unknown, Reason: "unscorable"}
 	}
-	return classify(b.ids[id], a)
+	return classify(id, a)
 }
 func classify(expected string, a *lmfpd.Analysis) Verdict {
 	v := Verdict{Status: Unknown, Reason: "unscorable"}
@@ -117,11 +116,9 @@ func classify(expected string, a *lmfpd.Analysis) Verdict {
 	v.Reason = a.Decision
 	v.Prediction = a.Prediction
 	v.Confidence = a.Probability
-	if a.Decision != "scored" || a.UsedOutputs != 3 {
-		return v
-	}
-	if a.Probability == nil || *a.Probability < minConfidence {
-		v.Reason = "low_confidence"
+	// A ranking is a binary comparison even when the SDK does not calibrate
+	// confidence for a partial sample. Transport errors do not produce a ranking.
+	if a.Prediction == "" {
 		return v
 	}
 	if a.Prediction == expected {
