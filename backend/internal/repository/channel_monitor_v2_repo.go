@@ -38,12 +38,12 @@ func (r *channelMonitorV2Repository) GetConfig(ctx context.Context) (*service.Ch
 		SELECT version, enabled, refresh_interval_seconds, platforms, group_ids,
 		       COALESCE(ignored_error_categories, '{}'),
 		       COALESCE(health_thresholds, '{}'::jsonb),
-		       updated_at, updated_by, cache_rate_display_caps
+		       updated_at, updated_by, cache_rate_display_caps, fingerprint_models
 		FROM channel_monitor_v2_config WHERE id = 1`).Scan(
 		&cfg.Version, &cfg.Enabled, &cfg.RefreshIntervalSeconds, &platforms,
 		pq.Array(&cfg.GroupIDs), pq.Array(&cfg.IgnoredErrorCategories),
 		&thresholds,
-		&cfg.UpdatedAt, &cfg.UpdatedBy, &displayCaps,
+		&cfg.UpdatedAt, &cfg.UpdatedBy, &displayCaps, pq.Array(&cfg.FingerprintModels),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get channel monitor v2 config: %w", err)
@@ -94,18 +94,18 @@ func (r *channelMonitorV2Repository) UpdateConfig(ctx context.Context, cfg servi
 		SET version = version + 1, enabled = $1, refresh_interval_seconds = $2,
 		    platforms = $3, group_ids = $4, ignored_error_categories = $5,
 		    health_thresholds = $6, updated_by = $7, updated_at = NOW(),
-		    cache_rate_display_caps = COALESCE($9::jsonb, cache_rate_display_caps)
+		    cache_rate_display_caps = COALESCE($9::jsonb, cache_rate_display_caps), fingerprint_models=COALESCE($10::text[],fingerprint_models)
 		WHERE id = 1 AND version = $8
 		RETURNING version, enabled, refresh_interval_seconds, platforms, group_ids,
 		          COALESCE(ignored_error_categories, '{}'),
 		          COALESCE(health_thresholds, '{}'::jsonb),
-		          updated_at, updated_by, cache_rate_display_caps`,
+		          updated_at, updated_by, cache_rate_display_caps, fingerprint_models`,
 		cfg.Enabled, cfg.RefreshIntervalSeconds, platforms, pq.Array(cfg.GroupIDs),
-		pq.Array(cfg.IgnoredErrorCategories), thresholds, cfg.UpdatedBy, expectedVersion, caps,
+		pq.Array(cfg.IgnoredErrorCategories), thresholds, cfg.UpdatedBy, expectedVersion, caps, pq.Array(cfg.FingerprintModels),
 	).Scan(&updated.Version, &updated.Enabled, &updated.RefreshIntervalSeconds, &raw,
 		pq.Array(&updated.GroupIDs), pq.Array(&updated.IgnoredErrorCategories),
 		&rawThresholds,
-		&updated.UpdatedAt, &updated.UpdatedBy, &rawDisplayCaps)
+		&updated.UpdatedAt, &updated.UpdatedBy, &rawDisplayCaps, pq.Array(&updated.FingerprintModels))
 	if err == sql.ErrNoRows {
 		return nil, service.ErrChannelMonitorV2ConfigConflict
 	}

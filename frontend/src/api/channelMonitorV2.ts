@@ -100,6 +100,8 @@ export interface MonitorCoverage {
 }
 
 export interface MonitorConfig {
+  fingerprint_models?: string[]
+  fingerprint_options?: string[]
   version: number
   enabled: boolean
   refresh_interval_seconds: 60 | 300

@@ -20,8 +20,8 @@ func TestIntelligenceGroupFromAccountSamples(t *testing.T) {
 		members        int
 		status, detail string
 	}{
-		{"one correct in pool", []IntelligencePoint{sample("green", 0), sample("red", -time.Second)}, 4, "green", "account_answer_21"},
-		{"whole rotation answered wrong", []IntelligencePoint{sample("yellow", 0), sample("yellow", -3*time.Minute)}, 2, "yellow", "all_accounts_answer_mismatch"},
+		{"one correct in pool", []IntelligencePoint{sample("green", 0), sample("red", -time.Second)}, 4, "green", "account_fingerprint_match"},
+		{"whole rotation answered wrong", []IntelligencePoint{sample("yellow", 0), sample("yellow", -3*time.Minute)}, 2, "yellow", "all_accounts_fingerprint_mismatch"},
 		{"missing member", []IntelligencePoint{sample("yellow", 0)}, 2, "red", "unavailable"},
 		{"transport is unscored", []IntelligencePoint{sample("yellow", -time.Second), sample("red", 0)}, 2, "red", "timeout"},
 		{"old green cannot be recounted", []IntelligencePoint{sample("yellow", 0), sample("green", -time.Minute)}, 2, "red", "unavailable"},

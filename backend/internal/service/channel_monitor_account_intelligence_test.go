@@ -24,7 +24,7 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	history := sqlmock.NewRows([]string{"account_id", "model", "checked_at", "status", "latency_ms"}).
 		AddRow(int64(8), IntelligenceModel, now.Add(-time.Minute), "yellow", int64(1200)).
 		AddRow(int64(8), IntelligenceModel, now, "red", int64(30000))
-	mock.ExpectQuery(`FROM channel_monitor_account_intelligence_history`).
+	mock.ExpectQuery(`FROM channel_monitor_account_fingerprints`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(history)
 

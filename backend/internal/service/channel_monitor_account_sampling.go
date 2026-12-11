@@ -19,6 +19,8 @@ const intelligenceCandidateSQL = `SELECT a.id,bool_or(g.account_intelligence_ena
  WHERE g.deleted_at IS NULL AND g.platform='openai' AND g.status='active'
  AND (g.account_intelligence_enabled OR g.id=ANY($1))
  AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
+ AND EXISTS (SELECT 1 FROM unnest($5::text[]) requested(model) WHERE NOT EXISTS (
+ SELECT 1 FROM channel_monitor_account_fingerprints f WHERE f.account_id=a.id AND f.model=requested.model AND f.started_at>$4))
  GROUP BY a.id ORDER BY (a.id<=$2),a.id LIMIT $3`
 
 func (s *ChannelMonitorIntelligence) tickAccounts() {
@@ -36,16 +38,16 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 	if free <= 0 {
 		return
 	}
-	groups, err := s.monitoredGroups(ctx)
+	groups, models, err := s.monitoredGroups(ctx)
 	if err != nil {
 		slog.Warn("account intelligence: channel scope unavailable")
-		groups = nil
+		return
 	}
 	channels := make([]int64, 0, len(groups))
 	for _, g := range groups {
 		channels = append(channels, g.ID)
 	}
-	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency)
+	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency, time.Now().UTC().Truncate(time.Minute).Add(-fingerprintInterval), pq.Array(models))
 	if err != nil {
 		slog.Warn("account intelligence: select failed")
 		return
@@ -90,12 +92,11 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		if a == nil || a.Platform != PlatformOpenAI || !a.IsActive() {
 			continue
 		}
-		models := IntelligenceModels
+
 		if !both[id] {
-			models = IntelligenceModels[:1]
 			eligible := false
 			for _, g := range channels {
-				if gateway.eligibleIntelligenceMember(privacy[g], a, g) {
+				if gateway.eligibleIntelligenceMember(privacy[g], a, g, models[0]) {
 					eligible = true
 					break
 				}
@@ -121,11 +122,11 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		s.runningAccounts[id] = true
 		s.accountMu.Unlock()
 		s.wg.Add(1)
-		go func(account *Account, models []string, channelOnly bool) {
+		go func(account *Account, models []string) {
 			defer s.wg.Done()
 			defer func() { s.accountMu.Lock(); delete(s.runningAccounts, account.ID); s.accountMu.Unlock() }()
-			s.sampleAccount(account, models, channelOnly)
-		}(a, supported, !both[id])
+			s.sampleAccount(account, models)
+		}(a, supported)
 		free--
 		if free == 0 {
 			break
@@ -133,37 +134,30 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 	}
 }
 
-func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []string, channelOnly bool) {
-	ctx, cancel := context.WithTimeout(s.ctx, IntelligenceProbeBudget+10*time.Second)
+func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []string) {
+	ctx, cancel := context.WithTimeout(s.ctx, fingerprintBudget+10*time.Second)
 	defer cancel()
-	release, ok := tryAcquireSingletonLeaderLock(ctx, nil, s.db, "channel-monitor-account-intelligence:"+strconv.FormatInt(account.ID, 10), s.owner, IntelligenceProbeBudget+20*time.Second)
+	release, ok := tryAcquireSingletonLeaderLock(ctx, nil, s.db, "channel-monitor-account-intelligence:"+strconv.FormatInt(account.ID, 10), s.owner, fingerprintBudget+20*time.Second)
 	if !ok {
 		return
 	}
 	defer release()
 	// A second instance can acquire the lock after the first already finished.
 	// The model-specific check under that lock prevents a second paid request.
-	minute := time.Now().UTC().Truncate(IntelligenceInterval)
+	started := time.Now().UTC().Truncate(time.Minute)
+	cutoff := started.Add(-fingerprintInterval)
+	accountSlots := make(chan struct{}, max(1, min(account.Concurrency, 3*len(models))))
 	var pending sync.WaitGroup
 	for _, model := range models {
 		var recent bool
-		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_monitor_account_intelligence_history WHERE account_id=$1 AND model=$2 AND checked_at>=$3)`, account.ID, model, minute).Scan(&recent)
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_monitor_account_fingerprints WHERE account_id=$1 AND model=$2 AND started_at>$3)`, account.ID, model, cutoff).Scan(&recent)
 		if err != nil || recent {
 			continue
 		}
 		pending.Add(1)
 		go func(model string) {
 			defer pending.Done()
-			if channelOnly && s.accountTest.openaiGatewayService.concurrencyService != nil {
-				slot, err := s.accountTest.openaiGatewayService.concurrencyService.AcquireAccountSlot(ctx, account.ID, account.Concurrency)
-				if err != nil || slot == nil || !slot.Acquired {
-					return
-				}
-				defer slot.ReleaseFunc()
-			}
-			point := intelligenceRetry(ctx, intelligenceRetryPolicy{attempts: IntelligenceMaxAttempts, timeout: IntelligenceTimeout, budget: IntelligenceProbeBudget, backoff: time.Second}, func(attempt context.Context) (IntelligencePoint, time.Duration) {
-				return s.probeAccountWithKeyOnce(attempt, account, nil, model)
-			})
+			point := s.fingerprintAccount(ctx, account, model, accountSlots)
 			if s.ctx.Err() != nil {
 				return
 			}
@@ -171,7 +165,7 @@ func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []st
 			// and used by the channel while this account's Astra is still busy.
 			save, done := context.WithTimeout(s.ctx, 5*time.Second)
 			defer done()
-			_, err := s.db.ExecContext(save, `INSERT INTO channel_monitor_account_intelligence_history(account_id,model,checked_at,status,latency_ms,detail) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, account.ID, model, time.Now().UTC(), point.Status, point.LatencyMs, point.Detail)
+			_, err := s.db.ExecContext(save, `INSERT INTO channel_monitor_account_fingerprints(account_id,model,checked_at,status,latency_ms,detail,started_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, account.ID, model, time.Now().UTC(), point.Status, point.LatencyMs, point.Detail, started)
 			if err != nil {
 				slog.Warn("account intelligence: save failed", "account_id", account.ID, "model", model)
 			}

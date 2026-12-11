@@ -8,7 +8,7 @@
       </span>
     </div>
     <div v-if="!compact" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
-      <template v-if="uptime">{{ uptime.model }} · {{ uptime.reasoning_effort }} · </template>
+      <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
       <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
       {{ t('channelMonitorV3.intelligence.window', { count: groupMinutes }) }}
     </div>
@@ -78,7 +78,7 @@ const visible = computed(() => props.compact
   : slots.value)
 const status = computed<DisplayState>(() => {
   const latest = [...visible.value].reverse().find(slot => slot.point)?.point
-  if (!latest || Date.now() - Date.parse(latest.checked_at) > 3 * minute || props.uptime?.status === 'stale') return 'unknown'
+  if (!latest || Date.now() - Date.parse(latest.checked_at) > Math.max(3 * minute, (props.uptime?.interval_seconds ?? 60) * 2000) || props.uptime?.status === 'stale') return 'unknown'
   if (props.uptime?.status === 'red' && (props.compact || latest.status !== 'red')) return 'unknown'
   return pointState(latest)
 })

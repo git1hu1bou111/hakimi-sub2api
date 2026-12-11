@@ -1274,8 +1274,8 @@ export default {
         enableAnyway: '仍然开启'
       },
       accountIntelligence: {
-        title: '逐账号降智检测',
-        hint: '仅 OpenAI 分组。启用账号每分钟尝试检测；单轮最多 16 个账号，超出时按最久未检测优先轮转。检测会消耗上游用量。'
+        title: '逐账号指纹检测',
+        hint: '每 10 分钟检测渠道状态设置中选择的模型，每个模型 3 道题。超时仅补测该题一次。最多同时检测 16 个账号，繁忙时顺延。渠道状态复用主模型结果。'
       },
       openaiFast: {
         title: 'OpenAI Fast 模式',

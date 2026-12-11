@@ -102,15 +102,15 @@ type intelligenceReadStub struct {
 	answerErr    error
 }
 
-func (r *intelligenceReadStub) History(_ context.Context, ids []int64, start, end time.Time, bucket time.Duration) (map[int64][]IntelligencePoint, error) {
+func (r *intelligenceReadStub) History(_ context.Context, _ string, ids []int64, start, end time.Time, bucket time.Duration) (map[int64][]IntelligencePoint, error) {
 	r.ids = ids
 	r.start, r.end, r.bucket = start, end, bucket
 	return map[int64][]IntelligencePoint{7: {{CheckedAt: time.Now(), Status: "yellow"}}}, nil
 }
-func (r *intelligenceReadStub) Latest(context.Context, int64) (*IntelligencePoint, error) {
+func (r *intelligenceReadStub) Latest(context.Context, string, int64) (*IntelligencePoint, error) {
 	return r.latest, nil
 }
-func (r *intelligenceReadStub) AnswerBuckets(_ context.Context, ids []int64, filter ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error) {
+func (r *intelligenceReadStub) AnswerBuckets(_ context.Context, _ string, ids []int64, filter ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error) {
 	r.answerIDs, r.answerFilter = ids, filter
 	if r.answerErr != nil {
 		return nil, r.answerErr
@@ -141,7 +141,7 @@ func TestIntelligenceAttachOnlyAuthorizedOpenAI(t *testing.T) {
 	require.Equal(t, 60, matrix.Items[0].Intelligence.WindowPoints)
 	require.Nil(t, matrix.Items[1].Intelligence)
 	require.Nil(t, matrix.Items[2].Intelligence)
-	repo.latest.CheckedAt = time.Now().Add(-5 * time.Minute)
+	repo.latest.CheckedAt = time.Now().Add(-21 * time.Minute)
 	require.NoError(t, svc.Attach(context.Background(), matrix, ChannelMonitorV2Filter{Bucket: 5 * time.Minute}))
 	require.Equal(t, "stale", matrix.Items[0].Intelligence.Status)
 }

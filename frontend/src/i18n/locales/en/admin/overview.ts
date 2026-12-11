@@ -1276,8 +1276,8 @@ export default {
         enableAnyway: 'Enable anyway'
       },
       accountIntelligence: {
-        title: 'Per-account intelligence monitoring',
-        hint: 'OpenAI groups only. Active accounts are checked each minute, up to 16 per round; overdue accounts are prioritized. Probes consume upstream usage.'
+        title: 'Per-account fingerprint checks',
+        hint: 'Every 10 minutes, check the models selected in channel monitor settings using three challenges each. Retry a timed-out challenge once. At most 16 accounts run concurrently. Channels reuse primary model results.'
       },
       openaiFast: {
         title: 'OpenAI Fast mode',

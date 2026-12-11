@@ -81,6 +81,24 @@
             </button>
           </div>
         </div>
+        <div v-if="draft.fingerprint_models?.length && draft.fingerprint_options?.length" class="space-y-3 px-5 py-4">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="text-sm">
+              {{ t('channelMonitorV2.settings.fingerprintPrimary') }}
+              <select v-model="draft.fingerprint_models[0]" class="input mt-1 w-full" :disabled="saving">
+                <option v-for="model in draft.fingerprint_options" :key="model" :value="model" :disabled="model === draft.fingerprint_models[1]">{{ model }}</option>
+              </select>
+            </label>
+            <label class="text-sm">
+              {{ t('channelMonitorV2.settings.fingerprintSecondary') }}
+              <select :value="draft.fingerprint_models[1] || ''" class="input mt-1 w-full" :disabled="saving" @change="setSecondaryFingerprint">
+                <option value="">{{ t('channelMonitorV2.settings.fingerprintNone') }}</option>
+                <option v-for="model in draft.fingerprint_options" :key="model" :value="model" :disabled="model === draft.fingerprint_models[0]">{{ model }}</option>
+              </select>
+            </label>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-dark-400">{{ t('channelMonitorV2.settings.fingerprintHint') }}</p>
+        </div>
       </div>
 
       <div class="card overflow-hidden !rounded-3xl !border-0 shadow-sm ring-1 ring-gray-900/5 dark:!bg-dark-800 dark:ring-dark-700">
@@ -455,6 +473,13 @@ function platformLabel(value: string) {
       composite: 'Composite',
     } as Record<string, string>
   )[value] || value
+}
+
+function setSecondaryFingerprint(event: Event) {
+  const models = draft.value?.fingerprint_models
+  if (!models?.length) return
+  const model = (event.target as HTMLSelectElement).value
+  models.splice(1, models.length - 1, ...(model ? [model] : []))
 }
 
 function normalizeConfig(value: MonitorConfig): MonitorConfig {

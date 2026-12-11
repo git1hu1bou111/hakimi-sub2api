@@ -166,3 +166,16 @@ describe('MonitorSettingsPanel platform configuration', () => {
     wrapper.unmount()
   })
 })
+
+it('saves a different primary fingerprint with the secondary probe disabled', async () => {
+  const value = config()
+  value.fingerprint_models = ['gpt-6.2-sol', 'gpt-6.2-astra']
+  value.fingerprint_options = [...value.fingerprint_models, 'gpt-5.4']
+  const wrapper = await panel(value)
+  const [primary, secondary] = wrapper.findAll('label select')
+  await secondary.setValue('')
+  await primary.setValue('gpt-5.4')
+  await button(wrapper, 'save').trigger('click')
+  await flushPromises()
+  expect(mocks.updateConfig.mock.calls[0][0].fingerprint_models).toEqual(['gpt-5.4'])
+})

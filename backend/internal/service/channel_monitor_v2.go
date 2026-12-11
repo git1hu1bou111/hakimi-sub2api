@@ -1,6 +1,9 @@
 package service
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/fingerprint"
+	"slices"
+
 	"context"
 	"errors"
 	"fmt"
@@ -38,6 +41,8 @@ type ChannelMonitorV2PlatformConfig struct {
 }
 
 type ChannelMonitorV2Config struct {
+	FingerprintModels      []string                         `json:"fingerprint_models,omitempty"`
+	FingerprintOptions     []string                         `json:"fingerprint_options,omitempty"`
 	Version                int                              `json:"version"`
 	Enabled                bool                             `json:"enabled"`
 	RefreshIntervalSeconds int                              `json:"refresh_interval_seconds"`
@@ -431,7 +436,8 @@ func (s *ChannelMonitorV2Service) hideUserRankingForViewer(ctx context.Context, 
 }
 
 func (s *ChannelMonitorV2Service) GetConfig(ctx context.Context) (*ChannelMonitorV2Config, error) {
-	return s.repo.GetConfig(ctx)
+	cfg, err := s.repo.GetConfig(ctx)
+	return adminFingerprintConfig(cfg, err)
 }
 
 func (s *ChannelMonitorV2Service) getEnabledConfig(ctx context.Context) (*ChannelMonitorV2Config, error) {
@@ -450,7 +456,8 @@ func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelM
 		return nil, err
 	}
 	cfg.UpdatedBy = &actorID
-	return s.repo.UpdateConfig(ctx, cfg, expectedVersion)
+	updated, err := s.repo.UpdateConfig(ctx, cfg, expectedVersion)
+	return adminFingerprintConfig(updated, err)
 }
 
 func (s *ChannelMonitorV2Service) ParseFilter(rangeValue string, platforms, models []string, groupIDs []int64) (ChannelMonitorV2Filter, error) {
@@ -777,7 +784,34 @@ func channelMonitorV2TopUsersWithSelf(items []ChannelMonitorV2UserRow, selfIndex
 	return out
 }
 
+func selectedFingerprints(cfg *ChannelMonitorV2Config) []string {
+	if cfg != nil && len(cfg.FingerprintModels) > 0 {
+		return cfg.FingerprintModels
+	}
+	return IntelligenceModels
+}
+func adminFingerprintConfig(cfg *ChannelMonitorV2Config, err error) (*ChannelMonitorV2Config, error) {
+	if err != nil || cfg == nil {
+		return cfg, err
+	}
+	copy := *cfg
+	copy.FingerprintModels = append([]string(nil), selectedFingerprints(cfg)...)
+	copy.FingerprintOptions = fingerprint.OpenAIModels()
+	return &copy, nil
+}
 func normalizeChannelMonitorV2Config(cfg *ChannelMonitorV2Config) error {
+	if models := cfg.FingerprintModels; models != nil {
+		if len(models) < 1 || len(models) > 2 || (len(models) == 2 && models[0] == models[1]) {
+			return fmt.Errorf("%w: select one or two distinct fingerprint models", ErrChannelMonitorV2InvalidConfig)
+		}
+		options := fingerprint.OpenAIModels()
+		for _, id := range models {
+			if !slices.Contains(options, id) {
+				return fmt.Errorf("%w: model has no OpenAI fingerprint reference", ErrChannelMonitorV2InvalidConfig)
+			}
+		}
+	}
+	cfg.FingerprintOptions = nil
 	for groupID, cap := range cfg.CacheRateDisplayCaps {
 		if groupID <= 0 || math.IsNaN(cap) || math.IsInf(cap, 0) || cap < 0 || cap > 100 {
 			return fmt.Errorf("%w: cache display caps require positive group IDs and percentages between 0 and 100", ErrChannelMonitorV2InvalidConfig)

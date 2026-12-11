@@ -8,7 +8,7 @@
       </span>
     </div>
     <p class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
-      <template v-if="uptime">{{ uptime.model }} · {{ uptime.reasoning_effort }} · </template>
+      <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
       <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
       {{ slotDuration }}
     </p>
@@ -76,7 +76,7 @@ const latest = computed<{ at?: number; status: IntelligenceStatus }>(() => {
     }
   }
   if (!Number.isFinite(at)) return { status: 'unknown' }
-  return { at, status: uptime?.status === 'stale' || Date.now() - at > 3 * minuteMs ? 'stale' : status }
+  return { at, status: uptime?.status === 'stale' || Date.now() - at > Math.max(3 * minuteMs, (uptime?.interval_seconds ?? 60) * 2000) ? 'stale' : status }
 })
 
 const statusLabel = computed(() => {

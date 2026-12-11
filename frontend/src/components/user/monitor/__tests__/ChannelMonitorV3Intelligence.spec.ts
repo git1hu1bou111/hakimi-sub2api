@@ -44,10 +44,10 @@ describe('V3 group answer buckets', () => {
     expect(slots).toHaveLength(18)
     expect(slots[0].classes()).toContain('bg-emerald-500')
     expect(slots[1].classes()).toContain('bg-amber-400')
-    expect(slots[1].attributes('title')).toBe(`${dateTime.format(start + 5 * minuteMs)} – ${dateTime.format(start + 10 * minuteMs - 1)} · 答对 4 次，答错 1 次`)
+    expect(slots[1].attributes('title')).toBe(`${dateTime.format(start + 5 * minuteMs)} – ${dateTime.format(start + 10 * minuteMs - 1)} · 匹配 4 次，不匹配 1 次`)
     for (const slot of slots.slice(2)) {
       expect(slot.classes().some(c => c.includes('bg-'))).toBe(false)
-      expect(slot.attributes('title')).toContain('无有效答案')
+      expect(slot.attributes('title')).toContain('无有效指纹')
       expect(slot.attributes('aria-label')).toBe(slot.attributes('title'))
     }
     expect(slots[2].attributes('title')).not.toBe(slots[3].attributes('title'))
@@ -63,7 +63,7 @@ describe('V3 group answer buckets', () => {
     expect(wrapper.get('[role="status"]').text()).toBe('检测超时')
     const bars = wrapper.findAll('[role="img"]')
     expect(bars).toHaveLength(18)
-    expect(bars.every(bar => bar.attributes('title')?.includes('无有效答案'))).toBe(true)
+    expect(bars.every(bar => bar.attributes('title')?.includes('无有效指纹'))).toBe(true)
 
     await wrapper.setProps({ uptime: { ...uptime, source: undefined, model: 'gpt-6-astra' } })
     expect(wrapper.text()).not.toContain('来自账号检测')
@@ -78,7 +78,7 @@ describe('V3 group answer buckets', () => {
     const colored = () => wrapper.findAll('[role="img"]').flatMap((slot, i) =>
       slot.classes().some(c => c.includes('bg-')) ? [[i, slot.classes().includes('bg-amber-400') ? 'yellow' : 'green']] : [])
     expect(colored()).toEqual([[13, 'yellow'], [14, 'green']])
-    expect(wrapper.findAll('[role="img"]')[13].attributes('title')).toMatch(/答错$/)
+    expect(wrapper.findAll('[role="img"]')[13].attributes('title')).toMatch(/不匹配$/)
     await wrapper.setProps({ window: { ...window, start: start + 5 * minuteMs } })
     expect(colored()).toEqual([[12, 'yellow'], [13, 'green'], [17, 'yellow']])
     await wrapper.setProps({ uptime: { ...uptime, answer_buckets: [] } })
@@ -99,7 +99,7 @@ describe('V3 group answer buckets', () => {
     expect(status().find('i').exists()).toBe(false)
     expect(wrapper.get('time').attributes('datetime')).toBe(stamp(85))
     await wrapper.setProps({ uptime: history([point(88, 'yellow')]) })
-    expect(status().text()).toBe('答错')
+    expect(status().text()).toBe('不匹配')
     expect(status().get('i').classes()).toContain('bg-amber-400')
     await wrapper.setProps({ uptime: undefined })
     expect(status().text()).toBe('暂无检测')

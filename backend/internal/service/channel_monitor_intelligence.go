@@ -86,33 +86,34 @@ type IntelligenceRepository interface {
 	ListGroups(context.Context, []int64) ([]IntelligenceGroup, error)
 	KeyCandidates(context.Context, int64) ([]int64, error)
 	AdminIDs(context.Context) ([]int64, error)
-	Latest(context.Context, int64) (*IntelligencePoint, error)
-	Save(context.Context, int64, IntelligencePoint) error
-	History(context.Context, []int64, time.Time, time.Time, time.Duration) (map[int64][]IntelligencePoint, error)
-	AnswerBuckets(context.Context, []int64, ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error)
+	Latest(context.Context, string, int64) (*IntelligencePoint, error)
+	Save(context.Context, string, int64, IntelligencePoint) error
+	History(context.Context, string, []int64, time.Time, time.Time, time.Duration) (map[int64][]IntelligencePoint, error)
+	AnswerBuckets(context.Context, string, []int64, ChannelMonitorV2Filter) (map[int64][]IntelligenceAnswerBucket, error)
 	Prune(context.Context, time.Time) error
 }
 
 // This worker is separate from the retired V1 probes and passive V2 scorer.
 // Reads never trigger paid requests, and only configured OpenAI groups run.
 type ChannelMonitorIntelligence struct {
-	repo            IntelligenceRepository
-	v2              ChannelMonitorV2Repository
-	keys            *APIKeyService
-	settings        channelMonitorRuntimeReader
-	db              *sql.DB
-	endpoint        string
-	client          *http.Client
-	owner           string
-	ctx             context.Context
-	cancel          context.CancelFunc
-	wg              sync.WaitGroup
-	startOnce       sync.Once
-	stopOnce        sync.Once
-	accountTest     *AccountTestService
-	accountMu       sync.Mutex
-	runningAccounts map[int64]bool
-	accountCursor   int64
+	repo             IntelligenceRepository
+	v2               ChannelMonitorV2Repository
+	keys             *APIKeyService
+	settings         channelMonitorRuntimeReader
+	db               *sql.DB
+	endpoint         string
+	client           *http.Client
+	owner            string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	startOnce        sync.Once
+	stopOnce         sync.Once
+	accountTest      *AccountTestService
+	accountMu        sync.Mutex
+	runningAccounts  map[int64]bool
+	accountCursor    int64
+	fingerprintSlots chan struct{}
 
 	groupMu             sync.Mutex
 	runningGroups       map[int64]bool
@@ -123,7 +124,7 @@ func NewChannelMonitorIntelligence(repo IntelligenceRepository, v2 ChannelMonito
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ChannelMonitorIntelligence{
 		repo: repo, v2: v2, keys: keys, settings: settings, db: db,
-		runningGroups: make(map[int64]bool), runningAccounts: make(map[int64]bool),
+		fingerprintSlots: make(chan struct{}, 32), runningGroups: make(map[int64]bool), runningAccounts: make(map[int64]bool),
 		endpoint: strings.TrimRight(endpoint, "/") + "/v1/responses",
 		client: &http.Client{
 			Timeout: IntelligenceTimeout,
@@ -177,20 +178,27 @@ func (s *ChannelMonitorIntelligence) Stop() {
 	s.stopOnce.Do(func() { s.cancel(); s.wg.Wait(); s.client.CloseIdleConnections() })
 }
 
-func (s *ChannelMonitorIntelligence) monitoredGroups(ctx context.Context) ([]IntelligenceGroup, error) {
+func (s *ChannelMonitorIntelligence) fingerprintConfig(ctx context.Context) (*ChannelMonitorV2Config, error) {
 	if s.v2 == nil {
 		return nil, nil
 	}
-	cfg, err := s.v2.GetConfig(ctx)
-	if err != nil || cfg == nil || !cfg.Enabled {
-		return nil, err
+	return s.v2.GetConfig(ctx)
+}
+func (s *ChannelMonitorIntelligence) monitoredGroups(ctx context.Context) ([]IntelligenceGroup, []string, error) {
+	cfg, err := s.fingerprintConfig(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, p := range cfg.Platforms {
-		if p.Platform == PlatformOpenAI && p.Enabled {
-			return s.repo.ListGroups(ctx, cfg.GroupIDs)
+	models := selectedFingerprints(cfg)
+	if cfg != nil && cfg.Enabled {
+		for _, p := range cfg.Platforms {
+			if p.Platform == PlatformOpenAI && p.Enabled {
+				groups, err := s.repo.ListGroups(ctx, cfg.GroupIDs)
+				return groups, models, err
+			}
 		}
 	}
-	return nil, nil
+	return nil, models, nil
 }
 
 func (s *ChannelMonitorIntelligence) tick() {
@@ -199,13 +207,13 @@ func (s *ChannelMonitorIntelligence) tick() {
 	if s.settings == nil || !s.settings.GetChannelMonitorRuntime(ctx).PassiveAggregationAllowed() {
 		return
 	}
-	groups, err := s.monitoredGroups(ctx)
+	groups, models, err := s.monitoredGroups(ctx)
 	if err != nil {
 		slog.Warn("intelligence monitor: list groups failed")
 		return
 	}
 	now := time.Now().UTC()
-	s.dispatchGroups(groups, now, s.aggregateGroup)
+	s.dispatchGroups(groups, now, func(g IntelligenceGroup, t time.Time) { s.aggregateGroup(g, t, models[0]) })
 	if now.Minute() == 0 {
 		if err := s.repo.Prune(ctx, now.Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
 			slog.Warn("intelligence monitor: history cleanup failed")
@@ -257,7 +265,7 @@ func (s *ChannelMonitorIntelligence) checkGroup(ctx context.Context, group Intel
 	defer release()
 
 	// Check the last recorded minute while holding the cross-replica group lock.
-	last, err := s.repo.Latest(ctx, group.ID)
+	last, err := s.repo.Latest(ctx, IntelligenceModel, group.ID)
 	if err != nil || !intelligenceProbeDue(last, round) {
 		return
 	}
@@ -278,7 +286,7 @@ func (s *ChannelMonitorIntelligence) checkGroup(ctx context.Context, group Intel
 	point.LatencyMs = int(time.Since(started).Milliseconds())
 	saveCtx, done := context.WithTimeout(s.ctx, 5*time.Second)
 	defer done()
-	if err := s.repo.Save(saveCtx, group.ID, point); err != nil {
+	if err := s.repo.Save(saveCtx, IntelligenceModel, group.ID, point); err != nil {
 		slog.Warn("intelligence monitor: save failed", "group_id", group.ID)
 	}
 }
@@ -521,6 +529,10 @@ func (s *ChannelMonitorIntelligence) probeAccountOnce(ctx context.Context, accou
 }
 
 func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Context, account *Account, key *APIKey, model string) (IntelligencePoint, time.Duration) {
+	return s.sendAccountProbe(parent, account, key, model, IntelligencePrompt, false, classifyIntelligenceText)
+}
+
+func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, account *Account, key *APIKey, model, prompt string, fingerprint bool, interpret func(string) IntelligencePoint) (IntelligencePoint, time.Duration) {
 	ctx, cancel := context.WithCancel(withIntelligenceProbeDeadline(parent))
 	defer cancel()
 	point := IntelligencePoint{Status: "red", Detail: "response_error"}
@@ -528,15 +540,14 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Cont
 		point.Detail = "request_error"
 		return point, 0
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"model": model,
-		"input": []map[string]any{{
-			"type": "message", "role": "user",
-			"content": []map[string]string{{"type": "input_text", "text": IntelligencePrompt}},
-		}},
-		"reasoning": map[string]string{"effort": "medium"},
-		"stream":    true, "store": false,
-	})
+	body := map[string]any{"model": model, "input": []map[string]string{{"role": "user", "content": prompt}}, "stream": true, "store": false}
+	if fingerprint {
+		body["instructions"] = "Follow the user's number-writing instructions. Do not use tools."
+	} else {
+		body["input"] = []map[string]any{{"type": "message", "role": "user", "content": []map[string]string{{"type": "input_text", "text": prompt}}}}
+		body["reasoning"] = map[string]string{"effort": "medium"}
+	}
+	payload, _ := json.Marshal(body)
 	recorder := &intelligenceStreamRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	c, _ := gin.CreateTestContext(recorder)
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
@@ -576,7 +587,7 @@ func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Cont
 		point.Detail = fmt.Sprintf("http_%d", status)
 		return point, intelligenceRetryAfter(recorder.Header().Get("Retry-After"), time.Now())
 	}
-	result := classifyIntelligenceStream(recorder.Body.String())
+	result := interpretIntelligenceStream(recorder.Body.String(), interpret)
 	if err != nil {
 		// The gateway may return a read error after forwarding the deltas.
 		// Keep an incomplete-stream diagnostic even if those deltas spell 21.
@@ -601,9 +612,8 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	if len(ids) == 0 {
 		return out, nil
 	}
-	// Channel-only members expose their shared Sol sample in the admin view.
-	// The independent account switch also enables the Astra row.
-	groups, err := s.monitoredGroups(ctx)
+	// Both account fingerprints are visible here. Channels consume Sol alone.
+	groups, models, err := s.monitoredGroups(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -617,14 +627,13 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
             AND g.status='active' AND (g.account_intelligence_enabled OR g.id=ANY($2))
         WHERE a.id=ANY($1) AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
         GROUP BY a.id HAVING bool_or(g.account_intelligence_enabled) OR EXISTS (
-            SELECT 1 FROM channel_monitor_account_intelligence_history h WHERE h.account_id=a.id
+            SELECT 1 FROM channel_monitor_account_fingerprints h WHERE h.account_id=a.id
             AND h.model=$3 AND h.checked_at>=GREATEST($4,min(ag.created_at)))
-        ORDER BY a.id`, pq.Array(ids), pq.Array(channels), IntelligenceModel, start)
+        ORDER BY a.id`, pq.Array(ids), pq.Array(channels), models[0], start)
 	if err != nil {
 		return nil, err
 	}
 	var accountIDs []int64
-	allModels := make(map[int64]bool)
 	for rows.Next() {
 		var id int64
 		var all bool
@@ -633,24 +642,19 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 			return nil, err
 		}
 		accountIDs = append(accountIDs, id)
-		allModels[id] = all
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, err
 	}
 	rows.Close()
-	index := make(map[[2]any]int, len(accountIDs)*len(IntelligenceModels))
+	index := make(map[[2]any]int, len(accountIDs)*len(models))
 	for _, id := range accountIDs {
-		models := IntelligenceModels
-		if !allModels[id] {
-			models = models[:1]
-		}
 		for _, model := range models {
 			index[[2]any{id, model}] = len(out)
 			out = append(out, AccountIntelligenceView{AccountID: id, Model: model, Uptime: IntelligenceUptime{
-				Model: model, ReasoningEffort: "medium", IntervalSeconds: int(IntelligenceInterval.Seconds()), TimeoutSeconds: int(IntelligenceTimeout.Seconds()),
-				RetryMaxAttempts: IntelligenceMaxAttempts, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()), Status: "unknown",
+				Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()), TimeoutSeconds: int(fingerprintTimeout.Seconds()),
+				RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()), Status: "unknown",
 				Points: []IntelligencePoint{}, WindowStart: start, BucketSeconds: 60, WindowPoints: IntelligenceSlots,
 			}})
 		}
@@ -659,7 +663,7 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 		return out, nil
 	}
 	history, err := s.db.QueryContext(ctx, `SELECT account_id, model, checked_at, status, latency_ms
-		FROM channel_monitor_account_intelligence_history
+		FROM channel_monitor_account_fingerprints
 		WHERE account_id=ANY($1) AND checked_at>=$2 AND checked_at<$3
 		ORDER BY account_id, model, checked_at`, pq.Array(accountIDs), start, end)
 	if err != nil {
@@ -709,7 +713,12 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 	// One bar is one minute; never blend it into the V2 five-minute/hour buckets.
 	end := time.Now().UTC().Truncate(IntelligenceInterval).Add(IntelligenceInterval)
 	start := end.Add(-IntelligenceSlots * IntelligenceInterval)
-	points, err := s.repo.History(ctx, ids, start, end, IntelligenceInterval)
+	cfg, err := s.fingerprintConfig(ctx)
+	if err != nil {
+		return err
+	}
+	model := selectedFingerprints(cfg)[0]
+	points, err := s.repo.History(ctx, model, ids, start, end, IntelligenceInterval)
 	if err != nil {
 		return err
 	}
@@ -718,7 +727,7 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 		if _, ok := latest[id]; ok {
 			continue
 		}
-		last, err := s.repo.Latest(ctx, id)
+		last, err := s.repo.Latest(ctx, model, id)
 		if err != nil {
 			return err
 		}
@@ -729,7 +738,7 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 	// window, but keep probe history independent of passive request coverage.
 	filter.Start, filter.End = matrix.Coverage.RequestedStart, matrix.Coverage.RequestedEnd
 	if filter.AnswerBuckets && !filter.Start.IsZero() && filter.End.After(filter.Start) && filter.Bucket > 0 {
-		answers, err = s.repo.AnswerBuckets(ctx, ids, filter)
+		answers, err = s.repo.AnswerBuckets(ctx, model, ids, filter)
 		if err != nil {
 			answers = nil
 			if ctx.Err() == nil {
@@ -747,9 +756,9 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 			history = []IntelligencePoint{}
 		}
 		view := &IntelligenceUptime{
-			Source: "account", Model: IntelligenceModel, ReasoningEffort: "medium", IntervalSeconds: int(IntelligenceInterval.Seconds()),
-			TimeoutSeconds: int(IntelligenceTimeout.Seconds()), Status: "unknown", Points: history,
-			RetryMaxAttempts: IntelligenceMaxAttempts, RetryBudgetSeconds: int(IntelligenceProbeBudget.Seconds()),
+			Source: "account", Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()),
+			TimeoutSeconds: int(fingerprintTimeout.Seconds()), Status: "unknown", Points: history,
+			RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()),
 			WindowStart: start, BucketSeconds: int(IntelligenceInterval.Seconds()), WindowPoints: IntelligenceSlots,
 			AnswerBuckets: answers[*row.GroupID],
 		}
@@ -759,7 +768,7 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 		if last := latest[*row.GroupID]; last != nil {
 			view.CheckedAt = &last.CheckedAt
 			view.Status = last.Status
-			if time.Since(last.CheckedAt) > 3*IntelligenceInterval {
+			if time.Since(last.CheckedAt) > 2*fingerprintInterval {
 				view.Status = "stale"
 			}
 		}

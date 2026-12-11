@@ -90,6 +90,10 @@ func (item *intelligenceStreamItem) observe(eventType string, frame *intelligenc
 }
 
 func classifyIntelligenceStream(body string) IntelligencePoint {
+	return interpretIntelligenceStream(body, classifyIntelligenceText)
+}
+
+func interpretIntelligenceStream(body string, interpret func(string) IntelligencePoint) IntelligencePoint {
 	items := make(map[int]*intelligenceStreamItem)
 	var completed *intelligenceResponse
 	var problem string
@@ -154,5 +158,5 @@ func classifyIntelligenceStream(body string) IntelligencePoint {
 	if strings.TrimSpace(text) == "" {
 		return IntelligencePoint{Status: "red", Detail: "empty_response"}
 	}
-	return classifyIntelligenceText(text)
+	return interpret(text)
 }

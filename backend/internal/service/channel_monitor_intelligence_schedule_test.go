@@ -18,7 +18,7 @@ type intelligenceScheduleHistory struct {
 	points map[int64][]IntelligencePoint
 }
 
-func (r *intelligenceScheduleHistory) Latest(_ context.Context, id int64) (*IntelligencePoint, error) {
+func (r *intelligenceScheduleHistory) Latest(_ context.Context, _ string, id int64) (*IntelligencePoint, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	list := r.points[id]
@@ -29,7 +29,7 @@ func (r *intelligenceScheduleHistory) Latest(_ context.Context, id int64) (*Inte
 	return &last, nil
 }
 
-func (r *intelligenceScheduleHistory) Save(_ context.Context, id int64, p IntelligencePoint) error {
+func (r *intelligenceScheduleHistory) Save(_ context.Context, _ string, id int64, p IntelligencePoint) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.points[id] = append(r.points[id], p)
