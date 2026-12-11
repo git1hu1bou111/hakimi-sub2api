@@ -1173,6 +1173,8 @@ type GatewayConfig struct {
 	StreamDataIntervalTimeout int `mapstructure:"stream_data_interval_timeout"`
 	// StreamKeepaliveInterval: 流式 keepalive 间隔（秒），0表示禁用
 	StreamKeepaliveInterval int `mapstructure:"stream_keepalive_interval"`
+	// ClaudeNonstreamKeepaliveInterval: /v1/messages JSON whitespace keepalive; 0 disables.
+	ClaudeNonstreamKeepaliveInterval int `mapstructure:"claude_nonstream_keepalive_interval"`
 	// ImageStreamDataIntervalTimeout: 图片流数据间隔超时（秒），0表示禁用
 	ImageStreamDataIntervalTimeout int `mapstructure:"image_stream_data_interval_timeout"`
 	// ImageStreamKeepaliveInterval: 图片流式 keepalive 间隔（秒），0表示禁用
@@ -2731,6 +2733,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
 	viper.SetDefault("gateway.stream_keepalive_interval", 10)
+	viper.SetDefault("gateway.claude_nonstream_keepalive_interval", 15)
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_nonstream_keepalive_interval", 0)
@@ -3655,6 +3658,12 @@ func (c *Config) Validate() error {
 	if c.Gateway.ImageStreamDataIntervalTimeout != 0 &&
 		(c.Gateway.ImageStreamDataIntervalTimeout < 60 || c.Gateway.ImageStreamDataIntervalTimeout > 1800) {
 		return fmt.Errorf("gateway.image_stream_data_interval_timeout must be 0 or between 60-1800 seconds")
+	}
+	if c.Gateway.ClaudeNonstreamKeepaliveInterval < 0 {
+		return fmt.Errorf("gateway.claude_nonstream_keepalive_interval must be non-negative")
+	}
+	if v := c.Gateway.ClaudeNonstreamKeepaliveInterval; v != 0 && (v < 5 || v > 60) {
+		return fmt.Errorf("gateway.claude_nonstream_keepalive_interval must be 0 or between 5-60 seconds")
 	}
 	if c.Gateway.ImageStreamKeepaliveInterval < 0 {
 		return fmt.Errorf("gateway.image_stream_keepalive_interval must be non-negative")

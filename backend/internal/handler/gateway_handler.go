@@ -246,6 +246,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	if !reqStream {
+		stopJSONKeepalive := service.StartClaudeMessagesJSONKeepalive(c, h.claudeMessagesJSONKeepaliveInterval())
+		defer stopJSONKeepalive()
+	}
+
 	// Track if we've started streaming (for error handling)
 	streamStarted := false
 
@@ -2995,4 +3000,11 @@ func (h *GatewayHandler) getUserMsgQueueMode(account *service.Account, parsed *s
 		mode = h.cfg.Gateway.UserMessageQueue.GetEffectiveMode()
 	}
 	return mode
+}
+
+func (h *GatewayHandler) claudeMessagesJSONKeepaliveInterval() time.Duration {
+	if h.cfg == nil || h.cfg.Gateway.ClaudeNonstreamKeepaliveInterval <= 0 {
+		return 0
+	}
+	return time.Duration(h.cfg.Gateway.ClaudeNonstreamKeepaliveInterval) * time.Second
 }

@@ -548,6 +548,10 @@ gateway:
   # Stream keepalive interval (seconds), 0=disable
   # 流式 keepalive 间隔（秒），0=禁用
   stream_keepalive_interval: 10
+  # Claude /v1/messages stream:false: flush JSON whitespace while waiting.
+  # 0 disables; otherwise 5-60 seconds. After the first heartbeat, late errors
+  # retain HTTP 200 with an Anthropic JSON error body and an Ops error record.
+  claude_nonstream_keepalive_interval: 15
   # Image stream data interval timeout (seconds), 0=disable; independent from ordinary text streams
   # 图片流数据间隔超时（秒），0=禁用；独立于普通文本流式
   image_stream_data_interval_timeout: 900
