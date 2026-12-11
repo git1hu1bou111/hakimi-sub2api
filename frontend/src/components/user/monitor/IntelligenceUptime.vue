@@ -9,7 +9,7 @@
     </div>
     <div v-if="!compact" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
       <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
-      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
+      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource', { minutes: Math.round(uptime.interval_seconds / 60) }) }} · </template>
       {{ t('channelMonitorV3.intelligence.window', { count: groupMinutes }) }}
     </div>
     <div v-if="bars.length" class="mt-2 grid h-5" :class="bars.length > 30 ? 'gap-px' : 'gap-[3px]'" :style="{ gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))` }">

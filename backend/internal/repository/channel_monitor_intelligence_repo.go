@@ -97,7 +97,14 @@ func (r *intelligenceRepository) Latest(ctx context.Context, model string, id in
 	return &p, err
 }
 func (r *intelligenceRepository) Save(ctx context.Context, model string, id int64, p service.IntelligencePoint) error {
-	_, err := r.db.ExecContext(ctx, `INSERT INTO channel_monitor_group_fingerprints(group_id,checked_at,status,latency_ms,detail,model) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, id, p.CheckedAt, p.Status, p.LatencyMs, p.Detail, model)
+	window := p.WindowStart
+	if window.IsZero() {
+		window = p.CheckedAt
+	}
+	_, err := r.db.ExecContext(ctx, `INSERT INTO channel_monitor_group_fingerprints(group_id,checked_at,status,latency_ms,detail,model,window_start) VALUES($1,$2,$3,$4,$5,$6,$7)
+        ON CONFLICT (group_id,model,window_start) DO UPDATE
+        SET checked_at=EXCLUDED.checked_at,status=EXCLUDED.status,latency_ms=EXCLUDED.latency_ms,detail=EXCLUDED.detail
+        WHERE channel_monitor_group_fingerprints.checked_at < EXCLUDED.checked_at`, id, p.CheckedAt, p.Status, p.LatencyMs, p.Detail, model, window)
 	return err
 }
 func (r *intelligenceRepository) Prune(ctx context.Context, before time.Time) error {
@@ -158,11 +165,11 @@ func (r *intelligenceRepository) AnswerBuckets(ctx context.Context, model string
 	if len(missing) == 0 {
 		return out, nil
 	}
-	bin := channelMonitorV2BucketExpr(filter, "checked_at")
+	bin := channelMonitorV2BucketExpr(filter, "COALESCE(window_start,checked_at)")
 	rows, err := r.db.QueryContext(ctx, `SELECT group_id, `+bin+` AS bucket_start,
 		COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow')
 		FROM channel_monitor_group_fingerprints
-		WHERE model=$5 AND group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow')
+		WHERE model=$5 AND group_id=ANY($2) AND COALESCE(window_start,checked_at) >= $3 AND COALESCE(window_start,checked_at) < $4 AND status IN ('green','yellow')
 		GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start`,
 		fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds())), pq.Array(missing), filter.Start, filter.End, model)
 	if err != nil {

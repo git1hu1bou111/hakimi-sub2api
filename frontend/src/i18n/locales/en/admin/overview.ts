@@ -1277,7 +1277,7 @@ export default {
       },
       accountIntelligence: {
         title: 'Per-account fingerprint checks',
-        hint: 'Every 10 minutes, check the models selected in channel monitor settings using three challenges each. Retry a timed-out challenge once. At most 16 accounts run concurrently. Channels reuse primary model results.'
+        hint: 'Every 5 minutes, check the models selected in channel monitor settings using three challenges each. Retry a timed-out challenge once. At most 16 accounts run concurrently. Channels reuse primary model results.'
       },
       openaiFast: {
         title: 'OpenAI Fast mode',

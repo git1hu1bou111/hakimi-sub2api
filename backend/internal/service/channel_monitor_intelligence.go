@@ -45,10 +45,11 @@ const (
 var IntelligenceModels = []string{IntelligenceModel, "gpt-6.2-astra"}
 
 type IntelligencePoint struct {
-	CheckedAt time.Time `json:"checked_at"`
-	Status    string    `json:"status"`
-	LatencyMs int       `json:"latency_ms"`
-	Detail    string    `json:"detail,omitempty"`
+	WindowStart time.Time `json:"-"` // Scheduled fingerprint round; CheckedAt records actual completion.
+	CheckedAt   time.Time `json:"checked_at"`
+	Status      string    `json:"status"`
+	LatencyMs   int       `json:"latency_ms"`
+	Detail      string    `json:"detail,omitempty"`
 }
 
 type IntelligenceAnswerBucket struct {

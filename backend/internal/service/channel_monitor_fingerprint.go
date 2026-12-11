@@ -10,13 +10,18 @@ import (
 )
 
 const (
-	fingerprintInterval = 10 * time.Minute
+	fingerprintInterval = 5 * time.Minute
 	fingerprintTimeout  = 90 * time.Second
 	fingerprintAttempts = 2
 	fingerprintBackoff  = 5 * time.Second
-	// Reserve two complete attempts per question and time to persist the result.
-	fingerprintBudget = 9*time.Minute + 30*time.Second
+	// All challenges run concurrently. Allow two attempts, their backoff, and scoring.
+	fingerprintBudget = fingerprintAttempts*fingerprintTimeout + fingerprintBackoff + 10*time.Second
 )
+
+// The 18-cell recent traffic timeline bins at :01, :06, :11, ... (UTC).
+func fingerprintWindow(t time.Time) time.Time {
+	return t.UTC().Add(-time.Minute).Truncate(fingerprintInterval).Add(time.Minute)
+}
 
 func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, account *Account, model string, accountSlots chan struct{}) IntelligencePoint {
 	start := time.Now()

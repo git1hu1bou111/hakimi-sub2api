@@ -9,7 +9,7 @@
     </div>
     <p class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
       <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
-      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource') }} · </template>
+      <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource', { minutes: Math.round(uptime.interval_seconds / 60) }) }} · </template>
       {{ slotDuration }}
     </p>
     <div class="v3-timeline-bars mt-2">

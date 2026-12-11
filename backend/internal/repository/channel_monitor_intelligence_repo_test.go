@@ -50,9 +50,9 @@ func TestIntelligenceAnswerBucketsCountScoredResultsOnMatrixGrid(t *testing.T) {
 				start = start.Add(time.Minute)
 			}
 			filter := service.ChannelMonitorV2Filter{Start: start, End: start.Add(18 * test.bucket), Bucket: test.bucket, TrailingMinutes: test.trailing}
-			query := "SELECT group_id, date_bin($1::interval,checked_at,TIMESTAMPTZ '" + test.origin + "') AS bucket_start, " +
+			query := "SELECT group_id, date_bin($1::interval,COALESCE(window_start,checked_at),TIMESTAMPTZ '" + test.origin + "') AS bucket_start, " +
 				"COUNT(*) FILTER (WHERE status='green'), COUNT(*) FILTER (WHERE status='yellow') FROM channel_monitor_group_fingerprints " +
-				"WHERE model=$5 AND group_id=ANY($2) AND checked_at >= $3 AND checked_at < $4 AND status IN ('green','yellow') " +
+				"WHERE model=$5 AND group_id=ANY($2) AND COALESCE(window_start,checked_at) >= $3 AND COALESCE(window_start,checked_at) < $4 AND status IN ('green','yellow') " +
 				"GROUP BY group_id, bucket_start ORDER BY group_id, bucket_start"
 			mock.ExpectQuery(regexp.QuoteMeta(query)).
 				WithArgs(fmt.Sprintf("%d seconds", int(test.bucket.Seconds())), "{4,5}", start, filter.End, service.IntelligenceModel).

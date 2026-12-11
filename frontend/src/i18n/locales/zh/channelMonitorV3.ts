@@ -4,7 +4,7 @@ export default {
     title: '渠道状态',
     intelligence: {
       title: '模型指纹',
-      accountSource: '来自账号检测 · 每 10 分钟',
+      accountSource: '来自账号检测 · 每 {minutes} 分钟',
       window: '近 {count} 分钟 · 每格 1 分钟',
       noData: '等待检测',
       legend: '绿色匹配 · 黄色不匹配',

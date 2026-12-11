@@ -102,7 +102,7 @@ export default {
       fingerprintPrimary: 'Primary model (channel status)',
       fingerprintSecondary: 'Second model (optional)',
       fingerprintNone: 'No second model',
-      fingerprintHint: 'Models come from the current fingerprint bank. Changes apply to the next 10-minute check.',
+      fingerprintHint: 'Models come from the current fingerprint bank. Changes apply to the next 5-minute check.',
       platformsHint:
         'Leave empty = show all real model names; when filled, only listed models get their own rows and the rest roll into “Other”',
       modelsPlaceholder: 'Empty = all real models; or list popular models (rest → Other)',

@@ -52,7 +52,7 @@ func TestFingerprintTimeoutRetriesOnlyOutstandingQuestion(t *testing.T) {
 			require.Equal(t, "timeout_after_retry_2", issue.Detail)
 		}
 	}
-	require.Greater(t, fingerprintBudget, 3*(2*fingerprintTimeout+fingerprintBackoff))
+	require.Greater(t, fingerprintBudget, 2*fingerprintTimeout+fingerprintBackoff)
 	require.Less(t, fingerprintBudget, fingerprintInterval)
 }
 
@@ -66,4 +66,17 @@ func TestFingerprintModelSelection(t *testing.T) {
 		require.ErrorIs(t, normalizeChannelMonitorV2Config(&ChannelMonitorV2Config{FingerprintModels: models}), ErrChannelMonitorV2InvalidConfig)
 	}
 	require.Equal(t, []string{"gpt-6.2-sol", "gpt-6.2-astra"}, selectedFingerprints(nil))
+}
+
+func TestFingerprintRoundsFollowRecentTrafficGrid(t *testing.T) {
+	start := time.Date(2026, 12, 12, 4, 1, 0, 0, time.UTC)
+	require.Equal(t, start.Add(-5*time.Minute), fingerprintWindow(start.Add(-time.Nanosecond)))
+	require.Equal(t, start, fingerprintWindow(start))
+	require.Equal(t, start, fingerprintWindow(start.Add(5*time.Minute-time.Nanosecond)))
+	require.Equal(t, start.Add(5*time.Minute), fingerprintWindow(start.Add(5*time.Minute)))
+	later := start.Add(6 * time.Minute)
+	point, ok := summarizeAccountIntelligence([]IntelligencePoint{{WindowStart: start, CheckedAt: later, Status: "green"}}, 1, nil)
+	require.True(t, ok)
+	require.Equal(t, start, point.WindowStart)
+	require.Equal(t, later, point.CheckedAt)
 }

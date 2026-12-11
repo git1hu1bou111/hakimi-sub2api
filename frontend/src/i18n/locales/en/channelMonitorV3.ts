@@ -4,7 +4,7 @@ export default {
     title: 'Channel status',
     intelligence: {
       title: 'Model fingerprint',
-      accountSource: 'Account check every 10 min',
+      accountSource: 'Account check every {minutes} min',
       window: 'Last {count} min · 1 min per bar',
       noData: 'Waiting for a check',
       legend: 'Green match · Yellow mismatch',

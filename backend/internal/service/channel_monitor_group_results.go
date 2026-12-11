@@ -10,22 +10,16 @@ import (
 	"github.com/lib/pq"
 )
 
-// Each lateral lookup uses (account_id, model, checked_at DESC). The last
-// scored group result consumes the observations leading to it. In a large
-// pool coverage can accumulate over several sampling rounds without counting
-// an old green on every refresh or treating unchecked members as wrong.
-const intelligenceGroupSourceSQL = `SELECT h.checked_at,h.status,h.latency_ms,
- CASE WHEN h.detail LIKE 'timeout%' THEN 'timeout' ELSE '' END
- FROM account_groups ag
- CROSS JOIN LATERAL (
-   SELECT checked_at,status,latency_ms,detail FROM channel_monitor_account_fingerprints
-   WHERE account_id=ag.account_id AND model=$2 AND checked_at >= ag.created_at
-     AND checked_at>GREATEST($3::timestamptz,COALESCE((
-       SELECT checked_at FROM channel_monitor_group_fingerprints
-       WHERE group_id=$1 AND model=$2 AND status IN ('green','yellow')
-       ORDER BY checked_at DESC LIMIT 1),$3))
-     AND checked_at<$4 ORDER BY checked_at DESC LIMIT 1
- ) h WHERE ag.group_id=$1 AND ag.account_id=ANY($5)`
+// Bound the indexed account scans and rebuild each launch window independently.
+const intelligenceGroupSourceSQL = `SELECT f.checked_at,f.started_at,f.status,f.latency_ms,
+ CASE WHEN f.detail LIKE 'timeout%' THEN 'timeout' ELSE '' END
+ FROM account_groups ag JOIN channel_monitor_account_fingerprints f ON f.account_id=ag.account_id
+ WHERE ag.group_id=$1 AND f.model=$2 AND f.started_at >= $3 AND f.checked_at < $4
+ AND f.checked_at >= ag.created_at AND ag.account_id=ANY($5)
+ AND f.started_at=date_bin('5 minutes', f.started_at, TIMESTAMPTZ '1970-01-01 00:01:00+00')
+ AND NOT EXISTS (SELECT 1 FROM channel_monitor_group_fingerprints old
+ WHERE old.group_id=ag.group_id AND old.model=f.model AND old.checked_at=f.checked_at AND old.window_start IS NULL)
+ ORDER BY f.started_at,f.account_id`
 
 func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, round time.Time, model string) {
 	if s.accountTest == nil || s.accountTest.accountRepo == nil || s.accountTest.openaiGatewayService == nil || s.db == nil {
@@ -54,12 +48,6 @@ func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, rou
 	if len(ids) == 0 {
 		return
 	}
-	last, err := s.repo.Latest(ctx, model, group.ID)
-	if err != nil {
-		return
-	}
-	// Use a closed minute. A late completion is timestamped when persisted
-	// and belongs to its own later minute; there is no speculative backfill.
 	end := round.UTC().Truncate(IntelligenceInterval)
 	rows, err := s.db.QueryContext(ctx, intelligenceGroupSourceSQL, group.ID, model, end.Add(-IntelligenceSlots*IntelligenceInterval), end, pq.Array(ids))
 	if err != nil {
@@ -67,19 +55,23 @@ func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, rou
 		return
 	}
 	defer rows.Close()
-	points := make([]IntelligencePoint, 0, len(ids))
+	windows := make(map[time.Time][]IntelligencePoint)
 	for rows.Next() {
 		var p IntelligencePoint
-		if err := rows.Scan(&p.CheckedAt, &p.Status, &p.LatencyMs, &p.Detail); err != nil {
+		if err := rows.Scan(&p.CheckedAt, &p.WindowStart, &p.Status, &p.LatencyMs, &p.Detail); err != nil {
 			return
 		}
-		points = append(points, p)
+		window := p.WindowStart.UTC()
+		windows[window] = append(windows[window], p)
 	}
 	if rows.Err() != nil {
 		return
 	}
-	point, ok := summarizeAccountIntelligence(points, len(ids), last)
-	if ok {
+	for _, points := range windows {
+		point, ok := summarizeAccountIntelligence(points, len(ids), nil)
+		if !ok {
+			continue
+		}
 		if err := s.repo.Save(ctx, model, group.ID, point); err != nil {
 			slog.Warn("intelligence monitor: save account summary failed", "group_id", group.ID)
 		}
@@ -108,21 +100,21 @@ func summarizeAccountIntelligence(points []IntelligencePoint, members int, last 
 	allWrong := len(points) == members
 	detail := "unavailable"
 	for _, p := range points {
-		if p.Status != "yellow" {
+		if p.Status != "yellow" || !p.WindowStart.Equal(newest.WindowStart) {
 			allWrong = false
 		}
-		if p.CheckedAt.Before(slot) {
+		if !p.WindowStart.Equal(newest.WindowStart) || (p.WindowStart.IsZero() && p.CheckedAt.Before(slot)) {
 			continue
 		}
 		if p.Status == "green" {
-			return IntelligencePoint{CheckedAt: newest.CheckedAt, LatencyMs: p.LatencyMs, Status: "green", Detail: "account_fingerprint_match"}, true
+			return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: p.LatencyMs, Status: "green", Detail: "account_fingerprint_match"}, true
 		}
 		if p.Status == "red" && strings.HasPrefix(p.Detail, "timeout") {
 			detail = "timeout"
 		}
 	}
 	if allWrong {
-		return IntelligencePoint{CheckedAt: newest.CheckedAt, LatencyMs: newest.LatencyMs, Status: "yellow", Detail: "all_accounts_fingerprint_mismatch"}, true
+		return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: newest.LatencyMs, Status: "yellow", Detail: "all_accounts_fingerprint_mismatch"}, true
 	}
-	return IntelligencePoint{CheckedAt: newest.CheckedAt, LatencyMs: newest.LatencyMs, Status: "red", Detail: detail}, true
+	return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: newest.LatencyMs, Status: "red", Detail: detail}, true
 }

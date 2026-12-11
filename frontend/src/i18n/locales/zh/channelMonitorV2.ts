@@ -101,7 +101,7 @@ export default {
       fingerprintPrimary: '主检测模型（渠道状态使用）',
       fingerprintSecondary: '第二检测模型（可选）',
       fingerprintNone: '关闭第二个模型',
-      fingerprintHint: '列表来自当前指纹库。每 10 分钟检测一次，保存后下一轮生效。',
+      fingerprintHint: '列表来自当前指纹库。每 5 分钟检测一次，保存后下一轮生效。',
       platformsHint: '留空 = 展示全部真实模型名；填写后仅名单内单独成行，其余归入「其他」',
       modelsPlaceholder: '留空=全部真实模型；或填写主流模型名单（其余归其他）',
       badgeAllModels: '全部模型',

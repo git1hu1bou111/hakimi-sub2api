@@ -20,7 +20,7 @@ const intelligenceCandidateSQL = `SELECT a.id,bool_or(g.account_intelligence_ena
  AND (g.account_intelligence_enabled OR g.id=ANY($1))
  AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
  AND EXISTS (SELECT 1 FROM unnest($5::text[]) requested(model) WHERE NOT EXISTS (
- SELECT 1 FROM channel_monitor_account_fingerprints f WHERE f.account_id=a.id AND f.model=requested.model AND f.started_at>$4))
+ SELECT 1 FROM channel_monitor_account_fingerprints f WHERE f.account_id=a.id AND f.model=requested.model AND f.started_at>=$4))
  GROUP BY a.id ORDER BY (a.id<=$2),a.id LIMIT $3`
 
 func (s *ChannelMonitorIntelligence) tickAccounts() {
@@ -47,7 +47,8 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 	for _, g := range groups {
 		channels = append(channels, g.ID)
 	}
-	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency, time.Now().UTC().Truncate(time.Minute).Add(-fingerprintInterval), pq.Array(models))
+	window := fingerprintWindow(time.Now())
+	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency, window, pq.Array(models))
 	if err != nil {
 		slog.Warn("account intelligence: select failed")
 		return
@@ -125,7 +126,7 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		go func(account *Account, models []string) {
 			defer s.wg.Done()
 			defer func() { s.accountMu.Lock(); delete(s.runningAccounts, account.ID); s.accountMu.Unlock() }()
-			s.sampleAccount(account, models)
+			s.sampleAccount(account, models, window)
 		}(a, supported)
 		free--
 		if free == 0 {
@@ -134,7 +135,7 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 	}
 }
 
-func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []string) {
+func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []string, window time.Time) {
 	ctx, cancel := context.WithTimeout(s.ctx, fingerprintBudget+10*time.Second)
 	defer cancel()
 	release, ok := tryAcquireSingletonLeaderLock(ctx, nil, s.db, "channel-monitor-account-intelligence:"+strconv.FormatInt(account.ID, 10), s.owner, fingerprintBudget+20*time.Second)
@@ -144,13 +145,14 @@ func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []st
 	defer release()
 	// A second instance can acquire the lock after the first already finished.
 	// The model-specific check under that lock prevents a second paid request.
-	started := time.Now().UTC().Truncate(time.Minute)
-	cutoff := started.Add(-fingerprintInterval)
+	if !fingerprintWindow(time.Now()).Equal(window) {
+		return
+	}
 	accountSlots := make(chan struct{}, max(1, min(account.Concurrency, 3*len(models))))
 	var pending sync.WaitGroup
 	for _, model := range models {
 		var recent bool
-		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_monitor_account_fingerprints WHERE account_id=$1 AND model=$2 AND started_at>$3)`, account.ID, model, cutoff).Scan(&recent)
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_monitor_account_fingerprints WHERE account_id=$1 AND model=$2 AND started_at>=$3)`, account.ID, model, window).Scan(&recent)
 		if err != nil || recent {
 			continue
 		}
@@ -165,7 +167,7 @@ func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []st
 			// and used by the channel while this account's Astra is still busy.
 			save, done := context.WithTimeout(s.ctx, 5*time.Second)
 			defer done()
-			_, err := s.db.ExecContext(save, `INSERT INTO channel_monitor_account_fingerprints(account_id,model,checked_at,status,latency_ms,detail,started_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, account.ID, model, time.Now().UTC(), point.Status, point.LatencyMs, point.Detail, started)
+			_, err := s.db.ExecContext(save, `INSERT INTO channel_monitor_account_fingerprints(account_id,model,checked_at,status,latency_ms,detail,started_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, account.ID, model, time.Now().UTC(), point.Status, point.LatencyMs, point.Detail, window)
 			if err != nil {
 				slog.Warn("account intelligence: save failed", "account_id", account.ID, "model", model)
 			}
