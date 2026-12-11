@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,12 +11,12 @@ import (
 )
 
 const (
-	fingerprintInterval = 5 * time.Minute
-	fingerprintTimeout  = 90 * time.Second
-	fingerprintAttempts = 2
-	fingerprintBackoff  = 5 * time.Second
-	// All challenges run concurrently. Allow two attempts, their backoff, and scoring.
-	fingerprintBudget = fingerprintAttempts*fingerprintTimeout + fingerprintBackoff + 10*time.Second
+	fingerprintInterval  = 5 * time.Minute
+	fingerprintTimeout   = 90 * time.Second
+	fingerprintAttempts  = 2
+	fingerprintBackoff   = 5 * time.Second
+	fingerprintMaxRounds = 3
+	fingerprintBudget    = fingerprintInterval - 15*time.Second
 )
 
 // The 18-cell recent traffic timeline bins at :01, :06, :11, ... (UTC).
@@ -23,12 +24,42 @@ func fingerprintWindow(t time.Time) time.Time {
 	return t.UTC().Add(-time.Minute).Truncate(fingerprintInterval).Add(time.Minute)
 }
 
-func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, account *Account, model string, accountSlots chan struct{}) IntelligencePoint {
-	start := time.Now()
+func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, account *Account, model string, accountSlots chan struct{}, window time.Time) IntelligencePoint {
 	bank, err := fingerprint.Load()
 	if err != nil || !bank.Supports(model) {
 		return IntelligencePoint{Status: "red", Detail: "no_reference"}
 	}
+	return scoreFingerprintRounds(ctx, window.Add(fingerprintInterval), func(roundCtx context.Context) IntelligencePoint {
+		return s.fingerprintRound(roundCtx, account, model, accountSlots, bank)
+	})
+}
+
+// A mismatch opens up to two independent confirmation rounds. Preserve the
+// last actual ranking if a later request fails or the window closes.
+func scoreFingerprintRounds(ctx context.Context, until time.Time, run func(context.Context) IntelligencePoint) IntelligencePoint {
+	start := time.Now()
+	result := run(ctx)
+	if result.Status == "yellow" {
+		history := []string{result.Detail}
+		retryCtx, cancel := context.WithDeadline(ctx, until)
+		defer cancel()
+		for len(history) < fingerprintMaxRounds && retryCtx.Err() == nil && time.Now().Before(until) {
+			next := run(retryCtx)
+			history = append(history, next.Detail)
+			if next.Status == "green" || next.Status == "yellow" {
+				result = next
+			}
+			if next.Status == "green" {
+				break
+			}
+		}
+		result.Detail += ":rounds=" + strings.Join(history, ",")
+	}
+	result.LatencyMs = int(time.Since(start).Milliseconds())
+	return result
+}
+
+func (s *ChannelMonitorIntelligence) fingerprintRound(ctx context.Context, account *Account, model string, accountSlots chan struct{}, bank *fingerprint.Bank) IntelligencePoint {
 	challenges, err := lmfpd.GenerateChallenges(3)
 	if err != nil {
 		return IntelligencePoint{Status: "red", Detail: "challenge_error"}
@@ -59,7 +90,6 @@ func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, acc
 		return answer, point, delay
 	})
 	if len(outputs) == 0 {
-		problem.LatencyMs = int(time.Since(start).Milliseconds())
 		return problem
 	}
 	verdict := bank.Score(model, outputs)
@@ -74,7 +104,7 @@ func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, acc
 	if verdict.Prediction != "" {
 		detail += ":" + verdict.Prediction
 	}
-	return IntelligencePoint{Status: status, Detail: detail, LatencyMs: int(time.Since(start).Milliseconds())}
+	return IntelligencePoint{Status: status, Detail: detail}
 }
 
 // Retry only the outstanding challenge. Each accepted reply is used exactly once.

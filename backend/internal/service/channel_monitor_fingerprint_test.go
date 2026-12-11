@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -79,4 +80,52 @@ func TestFingerprintRoundsFollowRecentTrafficGrid(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, start, point.WindowStart)
 	require.Equal(t, later, point.CheckedAt)
+}
+
+func TestFingerprintMismatchConfirmation(t *testing.T) {
+	pass := IntelligencePoint{Status: "green", Detail: "match:sol"}
+	fail := IntelligencePoint{Status: "yellow", Detail: "mismatch:luna"}
+	unavailable := IntelligencePoint{Status: "red", Detail: "http_503"}
+	for _, tc := range []struct {
+		name     string
+		points   []IntelligencePoint
+		calls    int
+		duration time.Duration
+		want     IntelligencePoint
+	}{
+		{"first match", []IntelligencePoint{pass}, 1, time.Minute, pass},
+		{"first error", []IntelligencePoint{unavailable}, 1, time.Minute, unavailable},
+		{"second match", []IntelligencePoint{fail, pass}, 2, time.Minute, pass},
+		{"third match", []IntelligencePoint{fail, unavailable, pass}, 3, time.Minute, pass},
+		{"three misses", []IntelligencePoint{fail, fail, fail}, 3, time.Minute, fail},
+		{"no later ranking", []IntelligencePoint{fail, unavailable, unavailable}, 3, time.Minute, fail},
+		{"expired window", []IntelligencePoint{fail}, 1, -time.Second, fail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := 0
+			deadline := time.Now().Add(tc.duration)
+			got := scoreFingerprintRounds(context.Background(), deadline, func(ctx context.Context) IntelligencePoint {
+				require.Less(t, n, len(tc.points))
+				if n > 0 {
+					d, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, deadline, d)
+				}
+				p := tc.points[n]
+				n++
+				return p
+			})
+			require.Equal(t, tc.calls, n)
+			require.Equal(t, tc.want.Status, got.Status)
+			details := tc.want.Detail
+			if tc.points[0].Status == "yellow" {
+				var rounds []string
+				for _, p := range tc.points[:n] {
+					rounds = append(rounds, p.Detail)
+				}
+				details += ":rounds=" + strings.Join(rounds, ",")
+			}
+			require.Equal(t, details, got.Detail)
+		})
+	}
 }

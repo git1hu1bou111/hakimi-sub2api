@@ -159,7 +159,7 @@ func (s *ChannelMonitorIntelligence) sampleAccount(account *Account, models []st
 		pending.Add(1)
 		go func(model string) {
 			defer pending.Done()
-			point := s.fingerprintAccount(ctx, account, model, accountSlots)
+			point := s.fingerprintAccount(ctx, account, model, accountSlots, window)
 			if s.ctx.Err() != nil {
 				return
 			}
