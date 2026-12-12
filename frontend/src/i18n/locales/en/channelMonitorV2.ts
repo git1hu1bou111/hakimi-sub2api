@@ -102,7 +102,7 @@ export default {
       fingerprintPrimary: 'Primary model',
       fingerprintSecondary: 'Second model (optional)',
       fingerprintNone: 'No second model',
-      fingerprintHint: 'Channel status shows fingerprints for each selected model. Changes apply to the next 5-minute check.',
+      fingerprintHint: 'When selected, gpt-6.3-astra is the only fingerprint shown on channel cards. Changes apply to the next 5-minute check.',
       platformsHint:
         'Leave empty = show all real model names; when filled, only listed models get their own rows and the rest roll into “Other”',
       modelsPlaceholder: 'Empty = all real models; or list popular models (rest → Other)',

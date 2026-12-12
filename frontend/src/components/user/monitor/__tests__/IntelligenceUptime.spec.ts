@@ -27,7 +27,7 @@ describe('Intelligence uptime', () => {
   it.each([false, true])('uses group failure wording only for group cards (compact=%s)', compact => {
     const wrapper = mount(IntelligenceUptime, { props: { compact, uptime: history([sample(59, 'yellow')]) } })
     expect(wrapper.get('[role="status"]').text()).toContain(compact ? 'intelligence.yellow' : 'intelligence.groupYellow')
-    expect(wrapper.text().includes('intelligence.groupLegend')).toBe(!compact)
+    expect(wrapper.text().includes('intelligence.legend')).toBe(!compact)
   })
 
   it('shows 60 chronological minutes with distinct timings for gaps and checks', () => {
@@ -85,7 +85,7 @@ describe('Intelligence uptime', () => {
     expect(bars).toHaveLength(3)
     expect(bars[0].classes()).toContain('bg-emerald-500')
     expect(bars[1].classes()).toContain('bg-amber-400')
-    expect(bars[2].classes()).toContain('bg-slate-400')
+    expect(bars[2].classes()).toContain('bg-amber-400')
     expect(bars[2].attributes('title')).toContain('intelligence.timeout')
     expect(bars[2].attributes('title')).toContain(':58')
     expect(wrapper.get('[role="status"]').text()).toContain('intelligence.timeout')
@@ -97,7 +97,7 @@ describe('Intelligence uptime', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('stale')
     await wrapper.setProps({ uptime: { ...history([sample(57, 'green'), sample(59, 'red', 'timeout')]), status: 'red' } })
     expect(wrapper.get('[role="status"]').text()).toContain('timeout')
-    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-slate-400')
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-amber-400')
     await wrapper.setProps({ uptime: history([]) })
     expect(wrapper.findAll('[role="img"]')).toHaveLength(60)
     expect(wrapper.get('[role="status"]').text()).toContain('unknown')
@@ -115,6 +115,19 @@ describe('Intelligence uptime', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('unavailable')
   })
 
+  it('uses the same any-match policy on legacy group cards without displaying coverage', async () => {
+    const observation = { ...sample(59, 'red', 'partial'), expected: 2, passed: 1, unavailable: 1 }
+    const uptime = { ...history([observation]), ...observation }
+    const wrapper = mount(IntelligenceUptime, { props: { uptime } })
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-emerald-500')
+    expect(wrapper.findAll('[role="img"]')[59].classes()).toContain('bg-emerald-500')
+    expect(wrapper.html()).not.toContain('intelligence.coverage')
+    const failed = { ...observation, passed: 0, unavailable: 2 }
+    await wrapper.setProps({ uptime: { ...history([failed]), ...failed } })
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-amber-400')
+    expect(wrapper.findAll('[role="img"]')[59].classes()).toContain('bg-amber-400')
+  })
+
   it('moves an observation to its correct minute after refresh and drops expired ones', async () => {
     const uptime = history([sample(0, 'green'), sample(58, 'yellow')])
     const wrapper = mount(IntelligenceUptime, { props: { uptime } })
@@ -126,7 +139,7 @@ describe('Intelligence uptime', () => {
     expect(bars[59].attributes('title')).toContain('intelligence.noRecord')
   })
 
-  it('renders both models once and falls back to the legacy primary when needed', async () => {
+  it('prefers 6.3 alone on channel cards while retaining the earlier configuration when absent', async () => {
     const primary = history([sample(59, 'green')])
     const secondary = { ...history([sample(59, 'red', 'capacity_busy')]), model: 'gpt-6.2-sol' }
     const row = { platform: 'openai', buckets: [], intelligence: primary, intelligence_models: [primary, secondary] } as unknown as MonitorMatrixRow
@@ -134,6 +147,10 @@ describe('Intelligence uptime', () => {
       global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } } })
     expect(wrapper.findAllComponents(ChannelMonitorV3Intelligence).map(c => c.props('uptime').model)).toEqual([primary.model, secondary.model])
     expect(wrapper.findAll('[role="status"]').map(c => c.text())).toEqual(['channelMonitorV3.intelligence.correct', 'channelMonitorV3.intelligence.busy'])
+    const latest = { ...primary, model: 'gpt-6.3-astra' }
+    await wrapper.setProps({ row: { ...row, intelligence_models: [primary, secondary, latest] } })
+    expect(wrapper.findAllComponents(ChannelMonitorV3Intelligence).map(c => c.props('uptime').model)).toEqual([latest.model])
+    expect(wrapper.text()).not.toContain(secondary.model)
     await wrapper.setProps({ row: { ...row, intelligence_models: undefined } })
     expect(wrapper.findAllComponents(ChannelMonitorV3Intelligence)).toHaveLength(1)
     expect(wrapper.text()).not.toContain(secondary.model)

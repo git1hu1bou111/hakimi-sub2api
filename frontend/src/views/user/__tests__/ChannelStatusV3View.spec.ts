@@ -202,7 +202,7 @@ describe('Channel status platform sections', () => {
     expect(last().attributes('aria-label')).toContain(interval('03:00', '02:56', '02:59') + ' · 可用率 100.0%')
   })
 
-  it('keeps scored availability distinct from raw sample success and fingerprint status', async () => {
+  it('keeps availability and independent fingerprint status without extra sample success text', async () => {
     const channel = row('openai', 159)
     channel.buckets = [{
       bucket_start: stamp('02:51'),
@@ -217,7 +217,7 @@ describe('Channel status platform sections', () => {
     const view = render(false)
     await flushPromises()
     expect(view.get('.grid.grid-cols-2').text()).toContain('可用率98.6%')
-    expect(view.text()).toContain('样本成功率 72.5%')
+    expect(view.html()).not.toMatch(/样本成功率|72\.5%|全部采集到的失败|sampleSuccess|availabilityHint/)
     expect(view.get('article [role="status"]').text()).toContain('intelligence.unconfirmed')
   })
 

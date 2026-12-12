@@ -6,14 +6,16 @@ import { minuteMs } from './passiveTimeline'
 export const useFingerprintClock = createSharedComposable(() => useTimestamp({ interval: 15_000 }))
 
 export function fingerprintModels(row: MonitorMatrixRow) {
-  // Keep one empty section when data has not arrived, and avoid duplicating the legacy primary model.
-  return row.intelligence_models?.length ? row.intelligence_models : [row.intelligence]
+  // Scope the 6.3 preference to public cards. Account rows keep every configured model.
+  const models = row.intelligence_models?.length ? row.intelligence_models : [row.intelligence]
+  const preferred = models.find(view => view?.model === 'gpt-6.3-astra')
+  return preferred ? [preferred] : models
 }
 
 // Never interpolate a raw diagnostic, model prediction, or provider message in the public UI.
 const reasonKeys: Record<string, string> = {
-  mixed: 'mixed', no_members: 'noMembers', missing: 'missing',
-  timeout: 'timeout', timeout_or_read_error: 'readError', network_error: 'readError',
+  no_members: 'noMembers', missing: 'missing',
+  timeout: 'timeout', queue_timeout: 'queueTimeout', timeout_or_read_error: 'readError', network_error: 'readError',
   invalid_response: 'invalidResponse', empty_response: 'invalidResponse',
   response_error: 'responseError', request_error: 'responseError', response_too_large: 'tooLarge',
   stream_incomplete: 'streamIncomplete', capacity_busy: 'busy', challenge_error: 'challengeError',
@@ -29,20 +31,14 @@ export function fingerprintReason(detail?: string) {
   return Object.prototype.hasOwnProperty.call(reasonKeys, code) ? reasonKeys[code] : 'unavailable'
 }
 
-export function coverageOf(item?: FingerprintCounts) {
-  if (!item?.expected || item.expected < 0) return undefined
-  const { expected, passed = 0, failed = 0 } = item
-  const valid = passed + failed
-  return { expected, passed, failed, valid, unavailable: Math.max(0, item.unavailable ?? 0, expected - valid) }
-}
+export type FingerprintState = IntelligencePoint['status']
 
-export type FingerprintState = IntelligencePoint['status'] | 'partial' | 'mixed'
-
+// A match wins in both current observations and older mixed/partial summaries.
+// Preserve technical failures for their explanatory text, but use the same yellow as mismatches.
 export function fingerprintState(item: FingerprintCounts, fallback: FingerprintState): FingerprintState {
-  const counts = coverageOf(item)
-  if ((counts && !counts.valid) || (item.unavailable && !item.passed && !item.failed)) return 'red'
-  if (item.detail === 'mixed' || (counts?.passed && counts.failed)) return 'mixed'
-  if (item.detail === 'partial' || (counts?.valid && counts.unavailable) || item.unavailable) return 'partial'
+  if ((item.passed ?? 0) > 0) return 'green'
+  if ((item.failed ?? 0) > 0) return 'yellow'
+  if (item.unavailable || item.expected) return 'red'
   return fallback
 }
 
@@ -58,24 +54,24 @@ export function latestFingerprint(uptime: IntelligenceUptime | undefined, now: n
     }
   }
   const detail = uptime?.detail ?? latest?.detail
-  const counts = uptime?.expected != null ? uptime : latest
+  const counts = uptime?.expected != null || uptime?.passed || uptime?.failed || uptime?.unavailable
+    ? uptime
+    : hasTimestamp || uptime?.status !== 'red' ? latest : undefined
   const expired = uptime?.status === 'stale' || now - at > Math.max(3 * minuteMs, (uptime?.interval_seconds ?? 60) * 2000)
   let status: FingerprintState = 'unknown'
   if (Number.isFinite(at)) {
     // Legacy account history omitted inconclusive points. Do not let the
     // previous valid point override an explicit error on that response.
     const actual = hasTimestamp || uptime?.status === 'red' ? uptime?.status : latest?.status
-    status = expired ? 'stale' : fingerprintState({ ...counts, detail }, actual ?? 'unknown')
+    status = expired ? 'stale' : fingerprintState(counts ?? {}, actual ?? 'unknown')
   }
-  return { at: Number.isFinite(at) ? at : undefined, status, detail, counts: coverageOf(counts) }
+  return { at: Number.isFinite(at) ? at : undefined, status, detail }
 }
 
 export const fingerprintColors: Record<FingerprintState, string> = {
   green: 'bg-emerald-500 dark:bg-emerald-400',
   yellow: 'bg-amber-400',
-  mixed: 'bg-amber-400 ring-1 ring-inset ring-amber-700/50',
-  partial: 'bg-sky-400 dark:bg-sky-500',
-  red: 'bg-slate-400 dark:bg-slate-500',
+  red: 'bg-amber-400',
   stale: 'bg-gray-200 dark:bg-dark-600',
   unknown: 'bg-gray-200 dark:bg-dark-600',
 }

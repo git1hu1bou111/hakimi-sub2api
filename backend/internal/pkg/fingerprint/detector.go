@@ -18,7 +18,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Reference release: lmfpd-data@0.0.1796749542592 (December 8, 2026).
+// Reference release: lmfpd-data@0.0.1797016988390 (December 11, 2026).
 //
 //go:embed reference/bundle.json
 var manifest []byte

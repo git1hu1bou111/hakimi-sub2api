@@ -98,3 +98,16 @@ func TestFullFingerprintMayStillHaveNoPrediction(t *testing.T) {
 	require.Equal(t, "not_model", v.Reason)
 	require.Empty(t, v.Prediction)
 }
+
+func TestFingerprint63AstraReference(t *testing.T) {
+	bank, err := Load()
+	require.NoError(t, err)
+	require.True(t, bank.Supports("gpt-6.3-astra"))
+	require.Contains(t, OpenAIModels(), "gpt-6.3-astra")
+	require.False(t, bank.Supports("gpt-6.3-sol"))
+	data, err := os.ReadFile("testdata/6.2-replies.json")
+	require.NoError(t, err)
+	var replies map[string][]lmfpd.Output
+	require.NoError(t, json.Unmarshal(data, &replies))
+	require.Equal(t, Fail, bank.Score("gpt-6.3-astra", replies["astra"]).Status)
+}

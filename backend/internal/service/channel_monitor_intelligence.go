@@ -427,11 +427,12 @@ func intelligenceRetryable(point IntelligencePoint) bool {
 	if point.Status != "red" {
 		return false
 	}
-	switch point.Detail {
-	case "insufficient_samples", "network_error", "timeout", "timeout_or_read_error", "invalid_response", "response_error", "stream_incomplete", "empty_response":
+	reason, _, _ := strings.Cut(point.Detail, ":")
+	switch reason {
+	case "insufficient_samples", "network_error", "timeout", "queue_timeout", "timeout_or_read_error", "invalid_response", "response_error", "stream_incomplete", "empty_response":
 		return true
 	}
-	code, err := strconv.Atoi(strings.TrimPrefix(point.Detail, "http_"))
+	code, err := strconv.Atoi(strings.TrimPrefix(reason, "http_"))
 	return err == nil && (code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || (code >= 500 && code <= 599))
 }
 
@@ -490,6 +491,8 @@ func (s *ChannelMonitorIntelligence) probeOnce(ctx context.Context, key string) 
 }
 
 type intelligenceResponse struct {
+	ID         string                   `json:"id"`
+	Type       string                   `json:"type"`
 	Error      json.RawMessage          `json:"error"`
 	Status     string                   `json:"status"`
 	OutputText string                   `json:"output_text"`
@@ -589,7 +592,7 @@ func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, ac
 	}
 	_, err := s.accountTest.openaiGatewayService.Forward(ctx, c, account, payload)
 	if parent.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		point.Detail = "timeout"
+		point.Detail = intelligenceTimeoutReason(recorder.Body.String())
 		return point, 0
 	}
 	if recorder.tooLarge {
@@ -619,6 +622,10 @@ func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, ac
 	if err != nil {
 		// The gateway may return a read error after forwarding the deltas.
 		// Keep an incomplete-stream diagnostic even if those deltas spell 21.
+		if strings.TrimSpace(recorder.Body.String()) == "" {
+			point.Detail = "timeout_or_read_error"
+			return point, 0
+		}
 		if result.Detail == "stream_incomplete" || errors.Is(err, ErrOpenAIUpstreamStreamTruncated) || errors.Is(err, io.ErrUnexpectedEOF) {
 			point.Detail = "stream_incomplete"
 		}
@@ -662,6 +669,7 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 		return nil, err
 	}
 	var accountIDs []int64
+	independent := make(map[int64]bool, len(ids))
 	for rows.Next() {
 		var id int64
 		var all bool
@@ -670,23 +678,13 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 			return nil, err
 		}
 		accountIDs = append(accountIDs, id)
+		independent[id] = all
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, err
 	}
 	rows.Close()
-	index := make(map[[2]any]int, len(accountIDs)*len(models))
-	for _, id := range accountIDs {
-		for _, model := range models {
-			index[[2]any{id, model}] = len(out)
-			out = append(out, AccountIntelligenceView{AccountID: id, Model: model, Uptime: IntelligenceUptime{
-				Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()), TimeoutSeconds: int(fingerprintTimeout.Seconds()),
-				RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()), Status: "unknown",
-				Points: []IntelligencePoint{}, WindowStart: start, BucketSeconds: 60, WindowPoints: IntelligenceSlots,
-			}})
-		}
-	}
 	if len(accountIDs) == 0 {
 		return out, nil
 	}
@@ -698,6 +696,11 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 		return nil, err
 	}
 	defer history.Close()
+	type source struct {
+		accountID int64
+		model     string
+	}
+	points := make(map[source][]IntelligencePoint, len(accountIDs)*len(models))
 	for history.Next() {
 		var accountID int64
 		var model string
@@ -707,20 +710,47 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 		if err := history.Scan(&accountID, &model, &checked, &status, &latency, &started, &detail); err != nil {
 			return nil, err
 		}
-		idx, ok := index[[2]any{accountID, model}]
-		if !ok {
-			continue
-		}
-		view := &out[idx].Uptime
-		point := IntelligencePoint{WindowStart: started, CheckedAt: checked, Status: status, LatencyMs: int(latency), Detail: FingerprintReason(detail)}
-		view.CheckedAt = &point.CheckedAt
-		view.Status, view.Detail = point.Status, point.Detail
-		if time.Since(checked) > 2*fingerprintInterval {
-			view.Status = "stale"
-		}
-		view.Points = append(view.Points, point)
+		key := source{accountID, model}
+		points[key] = append(points[key], IntelligencePoint{WindowStart: started, CheckedAt: checked, Status: status, LatencyMs: int(latency), Detail: FingerprintReason(detail)})
 	}
-	return out, history.Err()
+	if err := history.Err(); err != nil {
+		return nil, err
+	}
+	fallback := independentFingerprintFallback(models)
+	for _, id := range accountIDs {
+		visible := models
+		if independent[id] && len(fallback) > 0 && len(points[source{id, models[0]}]) == 0 {
+			// Only list models actually observed for this account while the
+			// configured probe is absent. Never relabel a 6.2 point as 6.3.
+			var previous []string
+			for _, model := range fallback {
+				if len(points[source{id, model}]) > 0 {
+					previous = append(previous, model)
+				}
+			}
+			if len(previous) > 0 {
+				visible = previous
+			}
+		}
+		for _, model := range visible {
+			view := IntelligenceUptime{
+				Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()), TimeoutSeconds: int(fingerprintTimeout.Seconds()),
+				RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()), Status: "unknown",
+				Points: []IntelligencePoint{}, WindowStart: start, BucketSeconds: 60, WindowPoints: IntelligenceSlots,
+			}
+			if records := points[source{id, model}]; len(records) > 0 {
+				view.Points = records
+				last := records[len(records)-1]
+				view.CheckedAt = &last.CheckedAt
+				view.Status, view.Detail = last.Status, last.Detail
+				if time.Since(last.CheckedAt) > 2*fingerprintInterval {
+					view.Status = "stale"
+				}
+			}
+			out = append(out, AccountIntelligenceView{AccountID: id, Model: model, Uptime: view})
+		}
+	}
+	return out, nil
 }
 
 // Attach uses only already-authorized matrix rows. No key, raw answer or

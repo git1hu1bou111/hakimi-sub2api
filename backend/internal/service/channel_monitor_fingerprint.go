@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	fingerprintInterval  = 5 * time.Minute
-	fingerprintTimeout   = 90 * time.Second
-	fingerprintAttempts  = 2
-	fingerprintBackoff   = 5 * time.Second
-	fingerprintMaxRounds = 3
-	fingerprintBudget    = fingerprintInterval - 15*time.Second
+	fingerprintInterval     = 5 * time.Minute
+	fingerprintTimeout      = 220 * time.Second
+	fingerprintRoundReserve = 30 * time.Second
+	fingerprintAttempts     = 2
+	fingerprintBackoff      = 5 * time.Second
+	fingerprintMaxRounds    = 3
+	fingerprintBudget       = fingerprintInterval - 15*time.Second
 )
 
 // The 18-cell recent traffic timeline bins at :01, :06, :11, ... (UTC).
@@ -35,9 +36,8 @@ func (s *ChannelMonitorIntelligence) fingerprintAccount(ctx context.Context, acc
 	})
 }
 
-// A first complete match needs no extra requests. A mismatch needs two
-// independent, identical predictions. Contradictory rankings cannot be
-// resolved by a transport error or a classifier abstention.
+// One complete, matching round is sufficient. Keep raw diagnostic classes
+// for the account audit trail even though all non-passes display as yellow.
 func scoreFingerprintRounds(ctx context.Context, until time.Time, run func(context.Context) IntelligencePoint) IntelligencePoint {
 	start := time.Now()
 	ctx, cancel := context.WithDeadline(ctx, until)
@@ -45,46 +45,48 @@ func scoreFingerprintRounds(ctx context.Context, until time.Time, run func(conte
 	deadline, _ := ctx.Deadline()
 	result := IntelligencePoint{Status: "red", Detail: "budget_exhausted"}
 	var history []string
-	votes := make(map[string]int)
 	for len(history) < fingerprintMaxRounds && ctx.Err() == nil {
-		// Leave room for one complete attempt before issuing fresh paid probes.
-		if len(history) > 0 && time.Until(deadline) < fingerprintTimeout {
+		remaining := time.Until(deadline)
+		if len(history) > 0 && remaining < fingerprintRoundReserve {
 			break
 		}
-		p := run(ctx)
-		history = append(history, p.Detail)
-		reason, rest, _ := strings.Cut(p.Detail, ":")
-		if p.Status == "green" || p.Status == "yellow" {
-			model, _, _ := strings.Cut(rest, ":")
-			key := p.Status + ":" + model
-			votes[key]++
-			if (p.Status == "green" && len(votes) == 1) || votes[key] >= 2 {
-				result = p
-				break
-			}
-		} else if len(votes) == 0 {
-			result = p
-			// A full sample rejected for its shape can be resampled once.
-			// Individual request failures already exhausted their retry policy.
-			if len(history) == 1 && reason == "not_model" {
-				continue
-			}
-			break
-		} else if reason != "not_model" && reason != "unscorable" {
-			// Do not replay transport failures, capacity rejections or 4xx
-			// by issuing a new round after an unresolved first prediction.
-			break
+		// Allow long queues while reserving time for additional rounds when feasible.
+		// A failed question can still retry early within its round.
+		reserve := time.Duration(fingerprintMaxRounds-len(history)-1) * fingerprintRoundReserve
+		roundEnd := deadline
+		if remaining >= reserve+fingerprintTimeout {
+			roundEnd = deadline.Add(-reserve)
 		}
-		result.Detail = "unconfirmed_mismatch"
-		if len(votes) > 1 {
-			result.Detail = "conflicting_predictions"
+		attempt, done := context.WithDeadline(ctx, roundEnd)
+		result = run(attempt)
+		done()
+		history = append(history, result.Detail)
+		if result.Status == "green" || !fingerprintRoundRetryable(result) {
+			break
 		}
 	}
-	if len(history) > 1 || (len(history) == 1 && result.Detail != history[0]) {
+	if len(history) > 1 {
 		result.Detail += ":rounds=" + strings.Join(history, ",")
 	}
 	result.LatencyMs = int(time.Since(start).Milliseconds())
 	return result
+}
+
+// Preserve admission controls, hard errors and provider backoff across rounds.
+func fingerprintRoundRetryable(p IntelligencePoint) bool {
+	if p.Status == "yellow" {
+		return true
+	}
+	reason, _, _ := strings.Cut(p.Detail, ":")
+	reason, _, _ = strings.Cut(reason, "_after_retry_")
+	switch reason {
+	case "not_model", "unscorable", "insufficient_answers":
+		return true
+	case "http_429", "http_503":
+		return false
+	}
+	p.Detail = reason
+	return intelligenceRetryable(p)
 }
 
 func (s *ChannelMonitorIntelligence) fingerprintRound(ctx context.Context, account *Account, model string, accountSlots chan struct{}, bank *fingerprint.Bank) IntelligencePoint {
@@ -92,7 +94,7 @@ func (s *ChannelMonitorIntelligence) fingerprintRound(ctx context.Context, accou
 	if err != nil {
 		return IntelligencePoint{Status: "red", Detail: "challenge_error"}
 	}
-	policy := intelligenceRetryPolicy{attempts: fingerprintAttempts, timeout: fingerprintTimeout, budget: 2*fingerprintTimeout + fingerprintBackoff + time.Second, backoff: fingerprintBackoff}
+	policy := intelligenceRetryPolicy{attempts: fingerprintAttempts, timeout: fingerprintTimeout, budget: fingerprintBudget, backoff: fingerprintBackoff}
 	outputs, problem := collectFingerprint(ctx, challenges, policy, func(attempt context.Context, q lmfpd.Challenge) (string, IntelligencePoint, time.Duration) {
 		// Hold one account slot per actual HTTP request, including retries.
 		for i, gate := range []chan struct{}{accountSlots, s.fingerprintSlots} {

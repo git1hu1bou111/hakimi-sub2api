@@ -3,7 +3,7 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <span class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ t('channelMonitorV3.intelligence.title') }}</span>
       <span class="inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 dark:text-gray-300" role="status">
-        <i class="h-2 w-2 rounded-full" :class="colors[latest.status]" aria-hidden="true" />
+        <i v-if="!['unknown', 'stale'].includes(latest.status)" class="h-2 w-2 rounded-full" :class="colors[latest.status]" aria-hidden="true" />
         {{ label(latest.status, latest.detail) }}
       </span>
     </div>
@@ -11,9 +11,6 @@
       <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
       <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource', { minutes: Math.round(uptime.interval_seconds / 60) }) }} · </template>
       {{ t('channelMonitorV3.intelligence.window', { count: groupMinutes }) }}
-    </div>
-    <div v-if="latest.counts" class="mt-1 text-[11px] text-gray-600 dark:text-gray-300">
-      {{ t('channelMonitorV3.intelligence.coverage', latest.counts) }}
     </div>
     <div v-if="bars.length" class="mt-2 grid h-5" :class="bars.length > 30 ? 'gap-px' : 'gap-[3px]'" :style="{ gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))` }">
       <span v-for="(bar, index) in bars" :key="bar.at"
@@ -26,7 +23,7 @@
       {{ t('channelMonitorV3.intelligence.noData') }}
     </div>
     <div v-if="!compact" class="mt-1.5 flex justify-between gap-2 text-[10px] text-gray-500 dark:text-gray-400">
-      <span>{{ t('channelMonitorV3.intelligence.groupLegend') }}</span>
+      <span>{{ t('channelMonitorV3.intelligence.legend') }}</span>
       <time v-if="uptime?.checked_at" :datetime="uptime.checked_at" :title="t('channelMonitorV3.intelligence.lastCheck', { time: time(uptime.checked_at) })">{{ time(uptime.checked_at) }}</time>
     </div>
   </section>

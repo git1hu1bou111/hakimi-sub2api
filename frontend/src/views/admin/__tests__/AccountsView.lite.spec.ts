@@ -202,7 +202,7 @@ describe('admin AccountsView lite account list', () => {
     const checked_at = new Date().toISOString()
     const checks = [
       { model: 'gpt-6.2-sol', status: 'green', detail: '' },
-      { model: 'gpt-6.2-astra', status: 'red', detail: 'unconfirmed' },
+      { model: 'gpt-6.3-astra', status: 'red', detail: 'unconfirmed' },
     ]
     getIntelligenceHistory.mockResolvedValue(checks.map(({ model, status, detail }) => ({
       account_id: 42, model, uptime: {
@@ -219,7 +219,9 @@ describe('admin AccountsView lite account list', () => {
         'channelMonitorV3.intelligence.green',
         'channelMonitorV3.intelligence.unconfirmed',
       ])
-      expect(account.findAll('[role="img"]')[1].classes()).toContain('bg-slate-400')
+      expect(account.findAll('[role="img"]')[1].classes()).toContain('bg-amber-400')
+      expect(account.text()).toContain('gpt-6.3-astra')
+      expect(account.text()).toContain('gpt-6.2-sol')
     } finally {
       wrapper.unmount()
     }

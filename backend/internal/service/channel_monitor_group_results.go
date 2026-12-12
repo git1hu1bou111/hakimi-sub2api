@@ -134,7 +134,7 @@ func FingerprintReason(detail string) string {
 	switch reason {
 	case "mixed", "partial", "missing", "no_members", "not_model", "no_reference", "challenge_error", "capacity_busy", "unavailable":
 		return reason
-	case "timeout", "timeout_or_read_error", "budget_exhausted", "insufficient_samples", "insufficient_answers",
+	case "timeout", "queue_timeout", "timeout_or_read_error", "budget_exhausted", "insufficient_samples", "insufficient_answers",
 		"unconfirmed_mismatch", "conflicting_predictions", "unconfirmed", "invalid_response", "empty_response", "response_too_large", "stream_incomplete",
 		"response_error", "network_error", "unscorable", "request_error":
 		return reason
@@ -188,7 +188,9 @@ func summarizeAccountIntelligence(points []IntelligencePoint, members int, last 
 	case result.Failed == members:
 		result.Status, result.Detail = "yellow", "all_accounts_fingerprint_mismatch"
 	case result.Passed > 0 && result.Failed > 0:
-		result.Detail = "mixed"
+		result.Status, result.Detail = "green", "mixed"
+	case result.Passed > 0:
+		result.Status, result.Detail = "green", "partial"
 	case result.Passed+result.Failed > 0:
 		result.Detail = "partial"
 	case cause != "":

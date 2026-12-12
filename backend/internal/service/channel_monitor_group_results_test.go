@@ -22,11 +22,11 @@ func TestIntelligenceGroupFromAccountSamples(t *testing.T) {
 		members        int
 		status, detail string
 	}{
-		{"mixed", []IntelligencePoint{sample("green", 0), sample("yellow", -time.Second)}, 2, "red", "mixed"},
+		{"mixed", []IntelligencePoint{sample("green", 0), sample("yellow", -time.Second)}, 2, "green", "mixed"},
 		{"capacity", []IntelligencePoint{{CheckedAt: now, Status: "red", Detail: "capacity_busy:gate=concurrency"}}, 1, "red", "capacity_busy"},
 		{"timeout", []IntelligencePoint{sample("red", 0)}, 1, "red", "timeout"},
 		{"all pass", []IntelligencePoint{sample("green", 0), sample("green", -time.Second)}, 2, "green", "account_fingerprint_match"},
-		{"one correct in pool", []IntelligencePoint{sample("green", 0), sample("red", -time.Second)}, 4, "red", "partial"},
+		{"one correct in pool", []IntelligencePoint{sample("green", 0), sample("red", -time.Second)}, 4, "green", "partial"},
 		{"whole rotation answered wrong", []IntelligencePoint{sample("yellow", 0), sample("yellow", -3*time.Second)}, 2, "yellow", "all_accounts_fingerprint_mismatch"},
 		{"missing member", []IntelligencePoint{sample("yellow", 0)}, 2, "red", "partial"},
 		{"transport is unscored", []IntelligencePoint{sample("yellow", -time.Second), sample("red", 0)}, 2, "red", "partial"},
@@ -88,6 +88,8 @@ func TestIntelligenceSnapshotLateCompletionAndNoMembers(t *testing.T) {
 	require.Equal(t, 1, repo.saved[0].Unavailable)
 	read(6*time.Minute, 2, first, late)
 	require.Equal(t, "mixed", repo.saved[1].Detail)
+	require.Equal(t, "green", repo.saved[0].Status)
+	require.Equal(t, "green", repo.saved[1].Status)
 	require.Equal(t, start, repo.saved[1].WindowStart)
 	require.Equal(t, late.CheckedAt, repo.saved[1].CheckedAt)
 	require.Equal(t, late.LatencyMs, repo.saved[1].LatencyMs)

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -10,10 +11,37 @@ import (
 	"github.com/lib/pq"
 )
 
-// Select only IDs and flags before hydrating the bounded page. An account can
+// A single-model public rollout must not disable independent checks for
+// accounts that only expose 6.2. Never expand the configuration used by
+// channel snapshots, aggregation, or public display.
+func independentFingerprintFallback(models []string) []string {
+	if len(models) == 1 && models[0] == "gpt-6.3-astra" {
+		return IntelligenceModels
+	}
+	return nil
+}
+
+func pendingAccountFingerprints(a *Account, models, sampled []string, independent bool) []string {
+	if fallback := independentFingerprintFallback(models); independent && len(fallback) > 0 && !a.IsModelSupported(models[0]) {
+		models = fallback
+	}
+	var pending []string
+	for _, model := range models {
+		if !slices.Contains(sampled, model) && a.IsModelSupported(model) {
+			pending = append(pending, model)
+		}
+	}
+	return pending
+}
+
+// Select IDs and current-window progress before hydrating the bounded page. An account can
 // belong to several groups; its independent switch and all displayed channels
-// still produce a single job. Rotate past unsupported accounts as well.
-const intelligenceCandidateSQL = `SELECT a.id,bool_or(g.account_intelligence_enabled)
+// still produce a single job. Rotate past the cursor first, then prioritize
+// empty arrays so fallback results go behind fresh IDs on each side.
+// The last check under the account lock still protects against concurrent writers.
+const intelligenceCandidateSQL = `SELECT a.id,bool_or(g.account_intelligence_enabled),
+ ARRAY(SELECT f.model FROM channel_monitor_account_fingerprints f
+       WHERE f.account_id=a.id AND f.started_at>=$4 AND f.model=ANY($6::text[]) ORDER BY f.model) AS sampled
  FROM account_groups ag JOIN groups g ON g.id=ag.group_id
  JOIN accounts a ON a.id=ag.account_id
  WHERE g.deleted_at IS NULL AND g.platform='openai' AND g.status='active'
@@ -21,7 +49,7 @@ const intelligenceCandidateSQL = `SELECT a.id,bool_or(g.account_intelligence_ena
  AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
  AND EXISTS (SELECT 1 FROM unnest($5::text[]) requested(model) WHERE NOT EXISTS (
  SELECT 1 FROM channel_monitor_account_fingerprints f WHERE f.account_id=a.id AND f.model=requested.model AND f.started_at>=$4))
- GROUP BY a.id ORDER BY (a.id<=$2),a.id LIMIT $3`
+ GROUP BY a.id ORDER BY (a.id<=$2),sampled,a.id LIMIT $3`
 
 func (s *ChannelMonitorIntelligence) tickAccounts() {
 	if s.db == nil || s.settings == nil || s.accountTest == nil || s.accountTest.accountRepo == nil || s.accountTest.openaiGatewayService == nil {
@@ -48,7 +76,7 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		channels = append(channels, g.ID)
 	}
 	window := fingerprintWindow(time.Now())
-	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency, window, pq.Array(models))
+	rows, err := s.db.QueryContext(ctx, intelligenceCandidateSQL, pq.Array(channels), s.accountCursor, 4*accountIntelligenceConcurrency, window, pq.Array(models), pq.Array(independentFingerprintFallback(models)))
 	if err != nil {
 		slog.Warn("account intelligence: select failed")
 		return
@@ -59,15 +87,18 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		privacy[groupID] = gateway.withOpenAIGroupPrivacyRequirement(ctx, &groupID)
 	}
 	var ids []int64
-	both := make(map[int64]bool)
+	independent := make(map[int64]bool)
+	sampled := make(map[int64][]string)
 	for rows.Next() {
 		var id int64
 		var all bool
-		if err = rows.Scan(&id, &all); err != nil {
+		var done pq.StringArray
+		if err = rows.Scan(&id, &all, &done); err != nil {
 			break
 		}
 		ids = append(ids, id)
-		both[id] = all
+		independent[id] = all
+		sampled[id] = done
 	}
 	if err == nil {
 		err = rows.Err()
@@ -95,11 +126,8 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 		}
 
 		var supported []string
-		for _, model := range models {
-			if !a.IsModelSupported(model) {
-				continue
-			}
-			if both[id] {
+		for _, model := range pendingAccountFingerprints(a, models, sampled[id], independent[id]) {
+			if independent[id] {
 				supported = append(supported, model)
 				continue
 			}

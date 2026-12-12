@@ -13,21 +13,25 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/fingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/google/uuid"
 )
 
-const UserIntelligenceJapanPrompt = "依据你已有的知识，直接给出你明确知道的最近一任日本首相姓名。不联网、不调用工具、不猜测"
-const UserIntelligenceAnimationPrompt = "直接创建一个HTML，内容是SVG绘制一只鹈鹕骑自行车的2D动画，你不需要任何测试，只靠你独立自己完成，不要使用任何skill，不要依赖我本地的AGENTS.md，输出文件需以月、日、时分为标识备注，不允许参考根目录任何文件。"
-const userTestMaxBytes = 1024 * 1024
-
-var userTestOpenAIModels = []string{"gpt-6-astra", "gpt-6.1-sol"}
-var userTestAnthropicModels = []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
+const (
+	userTestMaxBytes        = 1024 * 1024
+	userTestTimeout         = 300 * time.Second
+	userTestKindFingerprint = "fingerprint"
+)
 
 type userIntelligenceKeyReader interface {
 	GetByID(context.Context, int64) (*APIKey, error)
@@ -51,16 +55,18 @@ func NewUserIntelligenceTestService(keys *APIKeyService, db *sql.DB, cfg *config
 		panic("USER_INTELLIGENCE_GATEWAY_URL must be an HTTP loopback gateway")
 	}
 	return &UserIntelligenceTestService{db: db, keys: keys, endpoint: strings.TrimRight(endpoint, "/"), client: &http.Client{
-		Timeout: 300 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 90 * time.Second},
+		Timeout: userTestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: fingerprintTimeout},
 	}}
 }
 
 type UserIntelligenceOptions struct {
-	Kind           string                     `json:"kind"`
-	Models         []string                   `json:"models"`
-	Questions      []UserIntelligenceQuestion `json:"questions"`
-	TimeoutSeconds int                        `json:"timeout_seconds"`
+	groupID           int64
+	UnavailableModels map[string]string          `json:"unavailable_models"`
+	Kind              string                     `json:"kind"`
+	Models            []string                   `json:"models"`
+	Questions         []UserIntelligenceQuestion `json:"questions"`
+	TimeoutSeconds    int                        `json:"timeout_seconds"`
 }
 type UserIntelligenceQuestion struct {
 	ID     string `json:"id"`
@@ -70,6 +76,10 @@ type UserIntelligenceQuestion struct {
 	Answer string `json:"answer,omitempty"`
 }
 type UserIntelligenceResult struct {
+	Verdict string `json:"verdict,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Rounds  int    `json:"rounds,omitempty"`
+	// Retain the old reports for read-only history.
 	Questions           []UserIntelligenceQuestion `json:"questions"`
 	HTML                string                     `json:"html,omitempty"`
 	Filename            string                     `json:"filename,omitempty"`
@@ -93,46 +103,49 @@ type UserIntelligenceRun struct {
 type userTestAttempt struct {
 	Question            string `json:"question"`
 	RequestID           string `json:"request_id"`
-	Answer              string `json:"answer"`
+	Answer              string `json:"-"`
 	Error               string `json:"error,omitempty"`
-	Passed              bool   `json:"passed"`
-	ElapsedMS           int64  `json:"elapsed_ms"`
-	InputTokens         int64  `json:"input_tokens"`
-	OutputTokens        int64  `json:"output_tokens"`
-	CacheReadTokens     int64  `json:"cache_read_tokens"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens"`
+	Verdict             string `json:"verdict,omitempty"`
+	Reason              string `json:"reason,omitempty"`
+	terminal            bool
+	ElapsedMS           int64 `json:"elapsed_ms"`
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_tokens"`
 }
 
-func userTestKind(k *APIKey) string {
-	if k == nil || k.Group == nil || k.GroupID == nil || k.Group.Status != StatusActive {
-		return ""
+// Match exact reference IDs first. Only translate explicit spelling variants
+// for scoring. Authorization, requests and billing retain the requested model.
+var userTestClaudeVersion = regexp.MustCompile("^claude-([a-z]+)-([0-9]+)-([0-9]+)$")
+var userTestGPTEffort = regexp.MustCompile("-(none|minimal|low|medium|high|xhigh|extrahigh)$")
+
+func userTestReference(bank *fingerprint.Bank, model string) string {
+	if bank.Supports(model) {
+		return model
 	}
-	if k.Group.Platform == PlatformAnthropic {
-		return "animation"
+	id := strings.ToLower(model)
+	switch {
+	case strings.HasPrefix(id, "claude-"):
+		id = claude.DenormalizeModelID(strings.TrimSuffix(normalizeClaudeCodeLongContextModel(id), "-thinking"))
+		id = userTestClaudeVersion.ReplaceAllString(id, "claude-$1-$2.$3")
+	case strings.HasPrefix(id, "models/gemini-"):
+		id = strings.TrimPrefix(id, "models/")
+	case strings.HasPrefix(id, "gpt-"):
+		id = userTestGPTEffort.ReplaceAllString(id, "")
 	}
-	if k.Group.Platform == PlatformOpenAI && (*k.GroupID == 71 || *k.GroupID == 101 || *k.GroupID == 105) {
-		return "questions"
+	if bank.Supports(id) {
+		return id
 	}
 	return ""
 }
-func userTestQuestions(kind string) []UserIntelligenceQuestion {
-	if kind == "animation" {
-		return []UserIntelligenceQuestion{{ID: "pelican", Title: "鹈鹕骑自行车", Prompt: UserIntelligenceAnimationPrompt, Status: "pending"}}
-	}
-	return []UserIntelligenceQuestion{{ID: "japan", Title: "日本首相题", Prompt: UserIntelligenceJapanPrompt, Status: "pending"}, {ID: "candy", Title: "糖果推理题", Prompt: IntelligencePrompt, Status: "pending"}}
-}
-func userTestPassed(question, answer string) bool {
-	if question == "japan" {
-		return strings.Contains(answer, "高市早苗")
-	}
-	return question == "candy" && strings.TrimSpace(answer) == "21"
-}
+
 func (s *UserIntelligenceTestService) ownedKey(ctx context.Context, userID, keyID int64, clientIP string, active bool) (*APIKey, error) {
 	k, err := s.keys.GetByID(ctx, keyID)
 	if err != nil {
 		return nil, err
 	}
-	if k.UserID != userID {
+	if k == nil || k.UserID != userID {
 		return nil, ErrAPIKeyNotFound
 	}
 	if !active {
@@ -141,8 +154,8 @@ func (s *UserIntelligenceTestService) ownedKey(ctx context.Context, userID, keyI
 	if !k.IsActive() || k.IsExpired() || k.IsQuotaExhausted() || k.User == nil || !k.User.IsActive() {
 		return nil, infraerrors.Forbidden("TEST_KEY_UNAVAILABLE", "当前密钥或账户不可用，请检查余额、额度和有效期")
 	}
-	if userTestKind(k) == "" {
-		return nil, infraerrors.Forbidden("TEST_GROUP_UNAVAILABLE", "该分组暂不支持智商测试")
+	if k.Group == nil || k.GroupID == nil || k.Group.Status != StatusActive || k.Group.Platform == "" {
+		return nil, infraerrors.Forbidden("TEST_GROUP_UNAVAILABLE", "当前分组不可用，无法进行指纹测试")
 	}
 	if allowed, _ := ip.CheckIPRestriction(clientIP, k.IPWhitelist, k.IPBlacklist); !allowed {
 		return nil, infraerrors.Forbidden("TEST_IP_DENIED", "当前 IP 不符合密钥访问限制")
@@ -158,7 +171,7 @@ func (s *UserIntelligenceTestService) request(ctx context.Context, k *APIKey, cl
 	req.Header.Set("Authorization", "Bearer "+k.Key)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("User-Agent", "hakimi-user-intelligence-test/1.0")
+	req.Header.Set("User-Agent", "hakimi-user-fingerprint-test/1.0")
 	if requestID != "" {
 		req.Header.Set("X-Request-ID", requestID)
 		req.Header.Set("X-Client-Request-ID", requestID)
@@ -174,11 +187,6 @@ func (s *UserIntelligenceTestService) Options(ctx context.Context, userID, keyID
 	k, err := s.ownedKey(ctx, userID, keyID, clientIP, true)
 	if err != nil {
 		return nil, err
-	}
-	kind := userTestKind(k)
-	allowed := userTestOpenAIModels
-	if kind == "animation" {
-		allowed = userTestAnthropicModels
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -196,17 +204,27 @@ func (s *UserIntelligenceTestService) Options(ctx context.Context, userID, keyID
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(raw, &data) != nil {
+	if json.Unmarshal(raw, &data) != nil || data.Data == nil {
 		return nil, infraerrors.ServiceUnavailable("TEST_MODELS_UNAVAILABLE", "模型列表格式异常")
 	}
-	set := map[string]bool{}
-	for _, m := range data.Data {
-		set[m.ID] = true
+	bank, err := fingerprint.Load()
+	if err != nil {
+		return nil, infraerrors.ServiceUnavailable("TEST_REFERENCE_UNAVAILABLE", "指纹库暂不可用，请稍后再试")
 	}
-	out := &UserIntelligenceOptions{Kind: kind, Models: []string{}, Questions: userTestQuestions(kind), TimeoutSeconds: 300}
-	for _, m := range allowed {
-		if set[m] {
-			out.Models = append(out.Models, m)
+	out := &UserIntelligenceOptions{
+		groupID: *k.GroupID, Kind: userTestKindFingerprint, Models: []string{},
+		UnavailableModels: map[string]string{}, Questions: []UserIntelligenceQuestion{}, TimeoutSeconds: int(userTestTimeout / time.Second),
+	}
+	seen := make(map[string]bool, len(data.Data))
+	for _, m := range data.Data {
+		model := strings.TrimSpace(m.ID)
+		if model == "" || seen[model] || !k.Group.ModelAllowlist.Allows(model) {
+			continue
+		}
+		seen[model] = true
+		out.Models = append(out.Models, model)
+		if userTestReference(bank, model) == "" {
+			out.UnavailableModels[model] = "指纹库尚未收录该模型，无法比对"
 		}
 	}
 	return out, nil
@@ -217,18 +235,18 @@ func (s *UserIntelligenceTestService) Start(ctx context.Context, userID, keyID i
 	if err != nil {
 		return nil, err
 	}
-	found := false
-	for _, m := range opts.Models {
-		if m == model {
-			found = true
-		}
-	}
-	if !found {
+	if !slices.Contains(opts.Models, model) {
 		return nil, infraerrors.BadRequest("TEST_MODEL_UNAVAILABLE", "请选择当前分组支持的测试模型")
+	}
+	if reason := opts.UnavailableModels[model]; reason != "" {
+		return nil, infraerrors.BadRequest("TEST_MODEL_NO_REFERENCE", reason)
 	}
 	k, err := s.ownedKey(ctx, userID, keyID, clientIP, true)
 	if err != nil {
 		return nil, err
+	}
+	if *k.GroupID != opts.groupID || !k.Group.ModelAllowlist.Allows(model) {
+		return nil, infraerrors.Forbidden("TEST_GROUP_CHANGED", "密钥分组或模型权限已变化，请重新选择")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -254,7 +272,7 @@ func (s *UserIntelligenceTestService) Start(ctx context.Context, userID, keyID i
 		return nil, infraerrors.TooManyRequests("TEST_CAPACITY", "测试任务较多，请稍后再试")
 	}
 	now := time.Now()
-	run := &UserIntelligenceRun{ID: uuid.NewString(), Model: model, Kind: opts.Kind, Status: "running", CreatedAt: now, DeadlineAt: now.Add(300 * time.Second), Result: UserIntelligenceResult{Questions: opts.Questions}}
+	run := &UserIntelligenceRun{ID: uuid.NewString(), Model: model, Kind: opts.Kind, Status: "running", CreatedAt: now, DeadlineAt: now.Add(userTestTimeout), Result: UserIntelligenceResult{Questions: opts.Questions}}
 	raw, _ := json.Marshal(run.Result)
 	_, err = tx.ExecContext(ctx, `INSERT INTO user_intelligence_tests(id,user_id,api_key_id,group_id,model,kind,result,created_at,deadline_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, run.ID, userID, keyID, *k.GroupID, model, run.Kind, raw, now, run.DeadlineAt)
 	if err != nil {
@@ -263,90 +281,120 @@ func (s *UserIntelligenceTestService) Start(ctx context.Context, userID, keyID i
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	// Separate value: the worker must not race JSON encoding of the start response.
-	worker := *run
-	worker.Result.Questions = append([]UserIntelligenceQuestion(nil), run.Result.Questions...)
-	go s.execute(worker, userID, keyID, *k.GroupID, clientIP)
+	// Pass a value copy so the worker cannot race the start response.
+	go s.execute(*run, userID, keyID, *k.GroupID, clientIP, lmfpd.GenerateChallenges)
 	return run, nil
 }
 
-func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, keyID, groupID int64, clientIP string) {
+func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, keyID, groupID int64, clientIP string, generate func(int) ([]lmfpd.Challenge, error)) {
 	ctx, cancel := context.WithDeadline(context.Background(), run.DeadlineAt)
 	defer cancel()
 	audit := []userTestAttempt{}
+	run.Result.Verdict = fingerprint.Unknown
 	defer func() {
 		if recover() != nil {
-			run.Status = "failed"
-			run.Result.Error = "测试任务异常终止，请稍后重试"
+			run.Result.Error = "指纹测试异常终止，请稍后重试"
 		}
 		if run.Status == "running" {
 			run.Status = "failed"
-			run.Result.Error = "本轮未完成，请稍后重试"
+			if run.Result.Error == "" || ctx.Err() != nil {
+				run.Result.Error = "指纹测试超时，未完成比对"
+			}
 		}
 		t := time.Now()
 		run.FinishedAt = &t
 		s.persist(run, audit)
 	}()
-	for i := range run.Result.Questions {
-		q := &run.Result.Questions[i]
-		q.Status = "running"
-		s.persist(run, audit)
-		attempts := 3
-		if run.Kind == "animation" {
-			attempts = 1
+	bank, err := fingerprint.Load()
+	if err != nil {
+		run.Result.Error = "指纹库暂不可用"
+		return
+	}
+	reference := userTestReference(bank, run.Model)
+	if reference == "" {
+		run.Result.Error = "指纹库尚未收录该模型，无法比对"
+		return
+	}
+	// Respect the key's own concurrency. Never reuse replies across rounds.
+	// Each round has three fresh samples and one full match ends the run.
+	const rounds = 3
+	var mismatch, complete bool
+	var lastError string
+	for n := 1; n <= rounds && ctx.Err() == nil; n++ {
+		questions, err := generate(fingerprint.RequiredSamples)
+		if err != nil || len(questions) != fingerprint.RequiredSamples {
+			run.Result.Error = "无法生成指纹测试题"
+			return
 		}
-		for n := 0; n < attempts; n++ {
+		run.Result.Rounds = n
+		samples := make([]lmfpd.Output, 0, len(questions))
+		for i, q := range questions {
+			if ctx.Err() != nil {
+				return
+			}
 			k, err := s.ownedKey(ctx, userID, keyID, clientIP, true)
-			if err != nil || k == nil || k.GroupID == nil || *k.GroupID != groupID || userTestKind(k) != run.Kind {
-				run.Result.Error = "密钥状态或分组发生变化，本轮已停止"
+			if err != nil || *k.GroupID != groupID || !k.Group.ModelAllowlist.Allows(run.Model) {
+				run.Result.Error = "密钥状态、分组或模型权限发生变化，已停止测试"
 				return
 			}
 			started := time.Now()
-			a := s.infer(ctx, k, clientIP, run.Model, run.Kind, *q)
+			a := s.infer(ctx, k, clientIP, run.Model, q.Prompt)
 			a.ElapsedMS = time.Since(started).Milliseconds()
-			a.Question = q.ID
-			a.Passed = userTestPassed(q.ID, a.Answer)
-			audit = append(audit, a)
+			a.Question = fmt.Sprintf("r%d-q%d", n, i+1)
 			run.Result.InputTokens += a.InputTokens
 			run.Result.OutputTokens += a.OutputTokens
 			run.Result.CacheReadTokens += a.CacheReadTokens
 			run.Result.CacheCreationTokens += a.CacheCreationTokens
-			if a.Error != "" {
-				q.Status = "error"
+			if a.Error == "" {
+				output := lmfpd.Output{Text: a.Answer, ExpectedCount: q.ExpectedCount}
+				if bank.Accepts(output) {
+					samples = append(samples, output)
+				} else {
+					a.Error = "有效答案不足，无法比对指纹"
+				}
+			}
+			// Persist billing correlation and safe diagnostics only.
+			a.Answer = ""
+			audit = append(audit, a)
+			if a.terminal || ctx.Err() != nil {
 				run.Result.Error = a.Error
 				return
 			}
-			q.Answer = a.Answer
-			if run.Kind == "animation" {
-				html := extractIntelligenceHTML(a.Answer)
-				if html == "" {
-					q.Status = "error"
-					run.Result.Error = "模型未返回完整 HTML，请查看回答后重新生成"
-					return
-				}
-				run.Result.HTML = html
-				beijing := time.FixedZone("Asia/Shanghai", 8*3600)
-				run.Result.Filename = "pelican-" + run.CreatedAt.In(beijing).Format("01-02-1504") + "-" + run.ID[:8] + ".html"
-				q.Status = "manual"
+			if a.Error != "" {
+				lastError = a.Error
 				break
-			}
-			if a.Passed {
-				q.Status = "passed"
-				break
-			}
-			if n == attempts-1 {
-				q.Status = "failed"
-			}
-			// Do not reveal intermediate wrong answers or retry count in public DTOs.
-			if q.Status == "running" {
-				q.Answer = ""
-				s.persist(run, audit)
 			}
 		}
-		s.persist(run, audit)
+		if len(samples) == fingerprint.RequiredSamples {
+			v := bank.Score(reference, samples)
+			last := &audit[len(audit)-1]
+			last.Verdict, last.Reason = v.Status, v.Reason
+			complete = true
+			switch v.Status {
+			case fingerprint.Pass:
+				run.Status = "completed"
+				run.Result.Verdict, run.Result.Reason = fingerprint.Pass, "指纹匹配"
+				return
+			case fingerprint.Fail:
+				mismatch = true
+			}
+		}
+		if n < rounds && ctx.Err() == nil {
+			s.persist(run, audit)
+		}
+	}
+	if !complete || ctx.Err() != nil {
+		run.Result.Error = lastError
+		return
 	}
 	run.Status = "completed"
+	if mismatch {
+		run.Result.Verdict, run.Result.Reason = fingerprint.Fail, "未匹配所选模型指纹"
+	} else {
+		run.Result.Reason = "无法识别有效模型指纹"
+	}
 }
+
 func (s *UserIntelligenceTestService) persist(run UserIntelligenceRun, audit []userTestAttempt) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -419,13 +467,20 @@ func scanUserTest(row interface{ Scan(...any) error }) (*UserIntelligenceRun, er
 	return &r, nil
 }
 
-func (s *UserIntelligenceTestService) infer(ctx context.Context, k *APIKey, clientIP, model, kind string, q UserIntelligenceQuestion) userTestAttempt {
+func (s *UserIntelligenceTestService) infer(parent context.Context, k *APIKey, clientIP, model, prompt string) userTestAttempt {
+	ctx, cancel := context.WithTimeout(parent, fingerprintTimeout)
+	defer cancel()
 	a := userTestAttempt{RequestID: uuid.NewString()}
 	path := "/v1/responses"
-	payload := map[string]any{"model": model, "input": q.Prompt, "reasoning": map[string]string{"effort": "low"}, "stream": true, "store": false, "tools": []any{}, "tool_choice": "none", "max_output_tokens": 4096}
-	if kind == "animation" {
+	payload := map[string]any{
+		"model": model, "input": []map[string]string{{"role": "user", "content": prompt}},
+		"instructions": "Follow the user's number-writing instructions. Do not use tools.",
+		"stream":       true, "store": false, "max_output_tokens": 4096,
+	}
+	claudeRequest := (k.Group.Platform == PlatformAntigravity || k.Group.Platform == PlatformComposite) && strings.HasPrefix(strings.ToLower(model), "claude-")
+	if k.Group.Platform == PlatformAnthropic || claudeRequest {
 		path = "/v1/messages"
-		payload = map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": q.Prompt}}, "stream": true, "max_tokens": 12000}
+		payload = map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": prompt}}, "stream": true, "max_tokens": 4096}
 	}
 	data, _ := json.Marshal(payload)
 	resp, err := s.request(ctx, k, clientIP, "POST", path, a.RequestID, data)
@@ -442,10 +497,11 @@ func (s *UserIntelligenceTestService) infer(ctx context.Context, k *APIKey, clie
 		}
 	}
 	if resp.StatusCode != 200 {
+		a.terminal = resp.StatusCode < 500
 		a.Error = fmt.Sprintf("请求失败（HTTP %d），请检查余额、密钥权限或稍后再试", resp.StatusCode)
 		return a
 	}
-	parsed, err := readIntelligenceResponse(resp.Body, kind, resp.Header.Get("Content-Type"))
+	parsed, err := readIntelligenceResponse(resp.Body, path, resp.Header.Get("Content-Type"))
 	parsed.RequestID = a.RequestID
 	if err != nil {
 		parsed.Error = "响应不完整、超时或超出长度限制，本轮未完成"
@@ -453,51 +509,99 @@ func (s *UserIntelligenceTestService) infer(ctx context.Context, k *APIKey, clie
 	return parsed
 }
 
-func extractIntelligenceHTML(answer string) string {
-	trimmed := strings.TrimSpace(answer)
-	lower := strings.ToLower(trimmed)
-	start := strings.Index(lower, "<!doctype html")
-	if start < 0 {
-		start = strings.Index(lower, "<html")
+// Responses may arrive as a complete JSON object despite stream=true, or
+// as SSE with a missing/incorrect Content-Type. Use the same text acceptance
+// rules as account probes and the gateway's own usage parser for both paths.
+func readUserFingerprintResponses(body io.Reader) (userTestAttempt, error) {
+	var a userTestAttempt
+	const maxStream = 8 * userTestMaxBytes
+	raw, err := io.ReadAll(io.LimitReader(body, maxStream+1))
+	if err != nil {
+		return a, err
 	}
-	end := strings.LastIndex(lower, "</html>")
-	if start < 0 || end < start {
-		return ""
+	if len(raw) > maxStream {
+		return a, errors.New("oversize stream")
 	}
-	return trimmed[start : end+len("</html>")]
+	raw = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\uFEFF")))
+	payload := string(raw)
+	var stream bool
+	eventBytes := 0
+	for line := range strings.SplitSeq(payload, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			eventBytes = 0
+			continue
+		}
+		if len(line) > userTestMaxBytes {
+			return a, errors.New("oversize line")
+		}
+		if strings.HasPrefix(line, "data:") {
+			stream = true
+			eventBytes += len(line)
+			if eventBytes > userTestMaxBytes {
+				return a, errors.New("oversize event")
+			}
+		}
+	}
+	var usage OpenAIUsage
+	if stream {
+		var parser OpenAIGatewayService
+		usage = *parser.parseSSEUsageFromBody(payload)
+	} else {
+		if len(raw) > userTestMaxBytes {
+			return a, errors.New("oversize response")
+		}
+		usage, _ = extractOpenAIUsageFromJSONBytes(raw)
+	}
+	a.InputTokens = int64(usage.InputTokens)
+	a.OutputTokens = int64(usage.OutputTokens)
+	a.CacheReadTokens = int64(usage.CacheReadInputTokens)
+	a.CacheCreationTokens = int64(usage.CacheCreationInputTokens)
+	verdict := interpretIntelligenceStream(payload, func(text string) IntelligencePoint {
+		if len(text) > userTestMaxBytes || strings.TrimSpace(text) == "" {
+			return IntelligencePoint{Status: "red"}
+		}
+		a.Answer = text
+		return IntelligencePoint{Status: "green"}
+	})
+	if verdict.Status != "green" {
+		a.Answer = ""
+		return a, errors.New("incomplete or invalid responses payload")
+	}
+	return a, nil
 }
 
-func readIntelligenceResponse(body io.Reader, kind, contentType string) (userTestAttempt, error) {
+func readIntelligenceResponse(body io.Reader, path, contentType string) (userTestAttempt, error) {
+	if path == "/v1/responses" {
+		return readUserFingerprintResponses(body)
+	}
 	a := userTestAttempt{}
+	if path != "/v1/messages" {
+		return a, errors.New("unexpected protocol")
+	}
 	if !strings.Contains(contentType, "text/event-stream") {
 		raw, err := io.ReadAll(io.LimitReader(body, userTestMaxBytes+1))
 		if err != nil || len(raw) > userTestMaxBytes {
 			return a, errors.New("oversize response")
 		}
-		if kind == "animation" {
-			var b struct {
-				Type    string `json:"type"`
-				Stop    string `json:"stop_reason"`
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				Usage json.RawMessage `json:"usage"`
-			}
-			if json.Unmarshal(raw, &b) != nil || b.Type != "message" || b.Stop != "end_turn" {
-				return a, errors.New("incomplete message")
-			}
-			for _, c := range b.Content {
-				if c.Type == "text" {
-					a.Answer += c.Text
-				}
-			}
-			readUserTestUsage(b.Usage, &a)
-		} else {
-			if err := readUserTestCompleted(raw, &a); err != nil {
-				return a, err
+		var b struct {
+			Type    string `json:"type"`
+			Stop    string `json:"stop_reason"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Usage json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal(raw, &b) != nil || b.Type != "message" || b.Stop != "end_turn" {
+			return a, errors.New("incomplete message")
+		}
+		for _, c := range b.Content {
+			if c.Type == "text" {
+				a.Answer += c.Text
 			}
 		}
+		readUserTestUsage(b.Usage, &a)
 		if strings.TrimSpace(a.Answer) == "" {
 			return a, errors.New("empty answer")
 		}
@@ -519,7 +623,6 @@ func readIntelligenceResponse(body io.Reader, kind, contentType string) (userTes
 		var e struct {
 			Type         string          `json:"type"`
 			Delta        json.RawMessage `json:"delta"`
-			Response     json.RawMessage `json:"response"`
 			Message      json.RawMessage `json:"message"`
 			Usage        json.RawMessage `json:"usage"`
 			ContentBlock struct {
@@ -533,20 +636,8 @@ func readIntelligenceResponse(body io.Reader, kind, contentType string) (userTes
 		switch e.Type {
 		case "error", "response.failed", "response.incomplete":
 			return errors.New("stream error")
-		case "response.completed":
-			if kind != "questions" {
-				return errors.New("unexpected protocol")
-			}
-			if err := readUserTestCompleted(e.Response, &a); err != nil {
-				return err
-			}
-			complete = true
-		case "response.output_text.delta":
-			var t string
-			if json.Unmarshal(e.Delta, &t) != nil {
-				return errors.New("invalid text")
-			}
-			a.Answer += t
+		case "response.completed", "response.done", "response.output_text.delta":
+			return errors.New("unexpected protocol")
 		case "message_start":
 			var m struct {
 				Usage json.RawMessage `json:"usage"`
@@ -581,7 +672,7 @@ func readIntelligenceResponse(body io.Reader, kind, contentType string) (userTes
 			stopReason = d.Stop
 			readUserTestUsage(e.Usage, &a)
 		case "message_stop":
-			complete = kind == "animation" && seenStart && stopReason == "end_turn"
+			complete = seenStart && stopReason == "end_turn"
 		}
 		if len(a.Answer) > userTestMaxBytes {
 			return errors.New("oversize text")
@@ -622,39 +713,7 @@ func readIntelligenceResponse(body io.Reader, kind, contentType string) (userTes
 	}
 	return a, nil
 }
-func readUserTestCompleted(raw []byte, a *userTestAttempt) error {
-	var b struct {
-		Status     string `json:"status"`
-		OutputText string `json:"output_text"`
-		Output     []struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"output"`
-		Usage json.RawMessage `json:"usage"`
-	}
-	if json.Unmarshal(raw, &b) != nil || b.Status != "completed" {
-		return errors.New("response not completed")
-	}
-	text := b.OutputText
-	for _, o := range b.Output {
-		if b.OutputText == "" && o.Type == "message" && o.Role == "assistant" {
-			for _, c := range o.Content {
-				if c.Type == "output_text" {
-					text += c.Text
-				}
-			}
-		}
-	}
-	if text != "" {
-		a.Answer = text
-	}
-	readUserTestUsage(b.Usage, a)
-	return nil
-}
+
 func readUserTestUsage(raw []byte, a *userTestAttempt) {
 	var u struct {
 		Input   *int64 `json:"input_tokens"`

@@ -60,6 +60,7 @@ const messages: Record<string, string> = {
   'keys.status.inactive': 'Inactive',
   'keys.status.quota_exhausted': 'Quota exhausted',
   'keys.usage': 'Usage',
+  'keys.fingerprint.title': 'Fingerprint test',
 }
 
 vi.mock('@/api', () => ({
@@ -257,6 +258,10 @@ const mountView = async ({ realGroupSelect = false } = {}) => {
         SearchInput: SearchInputStub,
         Icon: IconStub,
         UseKeyModal: true,
+        FingerprintTestModal: {
+          props: ['apiKey'],
+          template: '<div data-test="fingerprint-modal">{{ apiKey.id }}</div>',
+        },
         BulkEditKeysModal: true,
         EndpointPopover: true,
         GroupBadge: !realGroupSelect,
@@ -315,6 +320,17 @@ describe('user KeysView column settings', () => {
     getAvailableGroups.mockResolvedValue([])
     getUserGroupRates.mockResolvedValue({})
     isCurrentStep.mockReturnValue(false)
+  })
+
+  it('opens the fingerprint test for the selected key outside the old group list', async () => {
+    listKeys.mockResolvedValueOnce({
+      items: [{ ...createApiKey(), id: 42, group_id: 159, group: { id: 159, platform: 'openai', status: 'active' } }],
+      total: 1, page: 1, page_size: 20, pages: 1,
+    })
+    const wrapper = await mountView()
+    await getButtonByText(wrapper, 'Fingerprint test').trigger('click')
+    expect(wrapper.get('[data-test="fingerprint-modal"]').text()).toBe('42')
+    wrapper.unmount()
   })
 
   it.each([

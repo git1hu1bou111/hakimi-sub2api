@@ -43,9 +43,11 @@ describe('V3 group answer buckets', () => {
     const slots = wrapper.findAll('[role="img"]')
     expect(slots).toHaveLength(18)
     expect(slots[0].classes()).toContain('bg-emerald-500')
-    expect(slots[1].classes()).toContain('bg-amber-400')
-    expect(slots[1].attributes('title')).toBe(`${dateTime.format(start + 5 * minuteMs)} – ${dateTime.format(start + 10 * minuteMs - 1)} · 匹配 4 次，不匹配 1 次`)
-    for (const slot of slots.slice(2)) {
+    expect(slots[1].classes()).toContain('bg-emerald-500')
+    expect(slots[1].attributes('title')).toBe(`${dateTime.format(start + 5 * minuteMs)} – ${dateTime.format(start + 10 * minuteMs - 1)} · 匹配`)
+    expect(slots[3].classes()).toContain('bg-amber-400')
+    expect(slots[3].attributes('title')).toContain('检测无结果')
+    for (const slot of [slots[2], ...slots.slice(4)]) {
       expect(slot.classes()).toContain('bg-gray-200')
       expect(slot.attributes('title')).toContain('无有效指纹')
       expect(slot.attributes('aria-label')).toBe(slot.attributes('title'))
@@ -56,11 +58,12 @@ describe('V3 group answer buckets', () => {
     expect(wrapper.text()).toContain('每格 5 分钟')
   })
 
-  it('keeps timed-out account checks ungraded on the 18-bar grid', async () => {
+  it('colors the latest timeout yellow but does not invent an absent launch bucket', async () => {
     const timedOut = { ...point(88, 'red'), detail: 'timeout' }
     const uptime = { ...history([timedOut]), checked_at: timedOut.checked_at, status: timedOut.status, answer_buckets: [] }
     const wrapper = mount(ChannelMonitorV3Intelligence, { props: { uptime, window } })
     expect(wrapper.get('[role="status"]').text()).toBe('检测超时')
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-amber-400')
     const bars = wrapper.findAll('[role="img"]')
     expect(bars).toHaveLength(18)
     expect(bars.every(bar => bar.attributes('title')?.includes('无有效指纹'))).toBe(true)
@@ -88,7 +91,7 @@ describe('V3 group answer buckets', () => {
     expect(colored()).toEqual([])
   })
 
-  it('keeps mixed, partially observed and fully inconclusive member windows distinct', async () => {
+  it('uses green for any match, yellow for failures and leaves missing buckets empty', async () => {
     const uptime: IntelligenceUptime = {
       ...history(), status: 'red', checked_at: stamp(88), expected: 2, passed: 1, failed: 1, detail: 'mixed',
       answer_buckets: [
@@ -97,22 +100,28 @@ describe('V3 group answer buckets', () => {
         { bucket_start: stamp(10), expected: 2, passed: 0, failed: 0, detail: 'timeout' },
         { bucket_start: stamp(15), expected: 3, passed: 3, failed: 0 },
         { bucket_start: stamp(20), expected: 0, passed: 0, failed: 0, detail: 'no_members' },
+        { bucket_start: stamp(30), expected: 3, passed: 0, failed: 1, unavailable: 2, detail: 'partial' },
       ],
     }
     const wrapper = mount(ChannelMonitorV3Intelligence, { props: { uptime, window } })
-    expect(wrapper.get('[role="status"]').text()).toBe('部分不匹配')
-    expect(wrapper.text()).toContain('可判定 2/2 · 匹配 1 · 不匹配 1 · 未判定 0')
+    expect(wrapper.get('[role="status"]').text()).toBe('匹配')
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-emerald-500')
+    expect(wrapper.text()).toContain('绿色通过 · 黄色未通过')
     const slots = wrapper.findAll('[role="img"]')
-    expect(slots[0].classes()).toContain('bg-amber-400')
-    expect(slots[1].classes()).toContain('bg-sky-400')
-    expect(slots[1].attributes('title')).toContain('部分判定 · 可判定 1/2')
-    expect(slots[2].classes()).toContain('bg-slate-400')
-    expect(slots[2].attributes('title')).toContain('检测超时 · 可判定 0/2')
-    expect(slots[3].classes()).toContain('bg-emerald-500')
+    for (const i of [0, 1, 3]) {
+      expect(slots[i].classes()).toContain('bg-emerald-500')
+      expect(slots[i].attributes('title')).toMatch(/ · 匹配$/)
+    }
+    for (const i of [2, 4, 6]) expect(slots[i].classes()).toContain('bg-amber-400')
+    expect(slots[2].attributes('title')).toContain('检测超时')
     expect(slots[4].attributes('title')).toContain('无符合条件的账号')
     expect(slots[5].classes()).toContain('bg-gray-200')
+    expect(slots[6].attributes('title')).toContain('不匹配')
     await slots[2].trigger('click')
-    expect(wrapper.text()).toContain('检测超时 · 可判定 0/2')
+    expect(wrapper.text()).toContain('检测超时')
+    expect(wrapper.html()).not.toMatch(/可判定|未判定|部分判定|部分不匹配|匹配 [0-9]|bg-sky-400|bg-slate-400/)
+    await wrapper.setProps({ uptime: { ...uptime, detail: 'partial', passed: 0, failed: 1, unavailable: 1 } })
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-amber-400')
   })
 
   it.each([
@@ -134,16 +143,18 @@ describe('V3 group answer buckets', () => {
     }
     const wrapper = mount(ChannelMonitorV3Intelligence, { props: { uptime, window } })
     expect(wrapper.get('[role="status"]').text()).toBe(expected)
+    expect(wrapper.get('[role="status"] i').classes()).toContain('bg-amber-400')
+    expect(wrapper.findAll('[role="img"]')[17].classes()).toContain('bg-amber-400')
     expect(wrapper.findAll('[role="img"]')[17].attributes('title')).toContain(expected)
     expect(wrapper.html()).not.toContain('sensitive diagnostic')
   })
 
-  it('shows the most recent actual check and leaves inconclusive and stale status uncolored', async () => {
+  it('shows the most recent actual check, including inconclusive attempts, and expires stale status', async () => {
     const uptime = history([point(85, 'green')])
     const wrapper = mount(ChannelMonitorV3Intelligence, { props: { uptime: { ...uptime, status: 'red', checked_at: stamp(88) }, window } })
     const status = () => wrapper.get('[role="status"]')
     expect(status().text()).toBe('检测无结果')
-    expect(status().find('i').exists()).toBe(false)
+    expect(status().get('i').classes()).toContain('bg-amber-400')
     expect(wrapper.get('time').attributes('datetime')).toBe(stamp(88))
     await wrapper.setProps({ uptime })
     expect(status().text()).toBe('检测已过期')

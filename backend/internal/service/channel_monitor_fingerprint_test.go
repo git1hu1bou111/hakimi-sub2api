@@ -54,7 +54,7 @@ func TestFingerprintTimeoutRetriesOnlyOutstandingQuestion(t *testing.T) {
 			require.Equal(t, "timeout_after_retry_2:valid=2/3:issues=q2=timeout+timeout", issue.Detail)
 		}
 	}
-	require.Greater(t, fingerprintBudget, 2*fingerprintTimeout+fingerprintBackoff)
+	require.Greater(t, fingerprintBudget, fingerprintTimeout+2*fingerprintRoundReserve)
 	require.Less(t, fingerprintBudget, fingerprintInterval)
 }
 
@@ -85,7 +85,7 @@ func TestFingerprintChallengeDiagnostics(t *testing.T) {
 }
 
 func TestFingerprintModelSelection(t *testing.T) {
-	for _, models := range [][]string{{"gpt-5.4"}, {"gpt-6.2-astra", "gpt-6.1-sol"}} {
+	for _, models := range [][]string{{"gpt-6.3-astra"}, {"gpt-5.4"}, {"gpt-6.2-astra", "gpt-6.1-sol"}} {
 		cfg := ChannelMonitorV2Config{FingerprintModels: models}
 		require.NoError(t, normalizeChannelMonitorV2Config(&cfg))
 		require.Equal(t, models, selectedFingerprints(&cfg))
@@ -109,61 +109,57 @@ func TestFingerprintRoundsFollowRecentTrafficGrid(t *testing.T) {
 	require.Equal(t, later, point.CheckedAt)
 }
 
-func TestFingerprintMismatchConfirmation(t *testing.T) {
-	pass := IntelligencePoint{Status: "green", Detail: "match:sol"}
+func TestFingerprintAnyCompleteMatchWins(t *testing.T) {
+	pass := IntelligencePoint{Status: "green", Detail: "match:gpt-6.3-astra"}
 	fail := IntelligencePoint{Status: "yellow", Detail: "mismatch:luna"}
-	retried := IntelligencePoint{Status: "yellow", Detail: "mismatch:luna:valid=3/3:issues=q1=timeout+ok"}
 	other := IntelligencePoint{Status: "yellow", Detail: "mismatch:astra"}
-	unavailable := IntelligencePoint{Status: "red", Detail: "http_503"}
-	abstain := IntelligencePoint{Status: "red", Detail: "not_model"}
-	unconfirmed := IntelligencePoint{Status: "red", Detail: "unconfirmed_mismatch"}
-	conflict := IntelligencePoint{Status: "red", Detail: "conflicting_predictions"}
+	no := IntelligencePoint{Status: "red", Detail: "not_model"}
+	format := IntelligencePoint{Status: "red", Detail: "invalid_response_after_retry_2:valid=2/3"}
+	timeout := IntelligencePoint{Status: "red", Detail: "timeout:valid=2/3"}
 	expired := IntelligencePoint{Status: "red", Detail: "budget_exhausted"}
+	hard := IntelligencePoint{Status: "red", Detail: "http_403"}
+	busy := IntelligencePoint{Status: "red", Detail: "http_429_after_retry_2"}
 	for _, tc := range []struct {
 		name     string
 		points   []IntelligencePoint
-		calls    int
 		duration time.Duration
 		want     IntelligencePoint
 	}{
-		{"first match", []IntelligencePoint{pass}, 1, fingerprintBudget, pass},
-		{"first error", []IntelligencePoint{unavailable}, 1, fingerprintBudget, unavailable},
-		{"abstention recovery", []IntelligencePoint{abstain, pass}, 2, fingerprintBudget, pass},
-		{"abstention retry capped", []IntelligencePoint{abstain, abstain}, 2, fingerprintBudget, abstain},
-		{"mismatch after abstention", []IntelligencePoint{abstain, fail, fail}, 3, fingerprintBudget, fail},
-		{"confirmed recovery", []IntelligencePoint{fail, pass, pass}, 3, fingerprintBudget, pass},
-		{"consistent mismatch", []IntelligencePoint{fail, retried}, 2, fingerprintBudget, retried},
-		{"confirmed after abstention", []IntelligencePoint{fail, abstain, fail}, 3, fingerprintBudget, fail},
-		{"inconsistent mismatch", []IntelligencePoint{fail, other, abstain}, 3, fingerprintBudget, conflict},
-		{"split ranking", []IntelligencePoint{fail, pass, unavailable}, 3, fingerprintBudget, conflict},
-		{"no later ranking", []IntelligencePoint{fail, abstain, abstain}, 3, fingerprintBudget, unconfirmed},
-		{"no extra transport retries", []IntelligencePoint{fail, unavailable}, 2, fingerprintBudget, unconfirmed},
-		{"no time for confirmation", []IntelligencePoint{fail}, 1, time.Minute, unconfirmed},
-		{"expired window", nil, 0, -time.Second, expired},
+		{"first", []IntelligencePoint{pass}, fingerprintBudget, pass},
+		{"second", []IntelligencePoint{fail, pass}, fingerprintBudget, pass},
+		{"two same misses then pass", []IntelligencePoint{fail, fail, pass}, fingerprintBudget, pass},
+		{"recover after errors", []IntelligencePoint{timeout, format, pass}, fingerprintBudget, pass},
+		{"recover after two no predictions", []IntelligencePoint{no, no, pass}, fingerprintBudget, pass},
+		{"three misses", []IntelligencePoint{fail, other, fail}, fingerprintBudget, fail},
+		{"three no predictions", []IntelligencePoint{no, no, no}, fingerprintBudget, no},
+		{"incomplete last round", []IntelligencePoint{fail, no, timeout}, fingerprintBudget, timeout},
+		{"stop on denial", []IntelligencePoint{hard}, fingerprintBudget, hard},
+		{"respect rate limit", []IntelligencePoint{fail, busy}, fingerprintBudget, busy},
+		{"short budget", []IntelligencePoint{fail}, 20 * time.Second, fail},
+		{"expired", nil, -time.Second, expired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n := 0
 			deadline := time.Now().Add(tc.duration)
+			var calls []string
 			got := scoreFingerprintRounds(context.Background(), deadline, func(ctx context.Context) IntelligencePoint {
-				require.Less(t, n, len(tc.points))
+				require.Less(t, len(calls), len(tc.points))
 				d, ok := ctx.Deadline()
 				require.True(t, ok)
-				require.Equal(t, deadline, d)
-				p := tc.points[n]
-				n++
-				return p
-			})
-			require.Equal(t, tc.calls, n)
-			require.Equal(t, tc.want.Status, got.Status)
-			details := tc.want.Detail
-			if n > 1 || (n == 1 && tc.points[0].Detail != details) {
-				var rounds []string
-				for _, p := range tc.points[:n] {
-					rounds = append(rounds, p.Detail)
+				require.False(t, d.After(deadline))
+				if tc.duration == fingerprintBudget {
+					require.Equal(t, deadline.Add(-time.Duration(2-len(calls))*fingerprintRoundReserve), d)
 				}
-				details += ":rounds=" + strings.Join(rounds, ",")
+				v := tc.points[len(calls)]
+				calls = append(calls, v.Detail)
+				return v
+			})
+			require.Len(t, calls, len(tc.points))
+			require.Equal(t, tc.want.Status, got.Status)
+			detail := tc.want.Detail
+			if len(calls) > 1 {
+				detail += ":rounds=" + strings.Join(calls, ",")
 			}
-			require.Equal(t, details, got.Detail)
+			require.Equal(t, detail, got.Detail)
 		})
 	}
 }

@@ -81,8 +81,10 @@ func (item *intelligenceStreamItem) observe(eventType string, frame *intelligenc
 		return
 	}
 	if eventType == "response.output_text.done" {
-		part.text.Reset()
-		part.text.WriteString(frame.Text)
+		if frame.Text != "" {
+			part.text.Reset()
+			part.text.WriteString(frame.Text)
+		}
 		part.done = true
 	} else {
 		part.text.WriteString(frame.Delta)
@@ -93,7 +95,49 @@ func classifyIntelligenceStream(body string) IntelligencePoint {
 	return interpretIntelligenceStream(body, classifyIntelligenceText)
 }
 
+// Distinguish an explicit queue wait from a timeout during generation.
+// Never save provider text, queue identifiers or partial answers.
+func intelligenceTimeoutReason(body string) string {
+	queued, progress := false, false
+	forEachOpenAISSEFrame(body, func(event string, _ []byte) {
+		switch event {
+		case "response.queued":
+			queued = true
+		case "response.in_progress", "response.output_text.delta", "response.output_item.added", "response.output_text.done", "response.completed", "response.done":
+			progress = true
+		}
+	})
+	if queued && !progress {
+		return "queue_timeout"
+	}
+	return "timeout"
+}
+
+// Only decode fields belonging to this event. Providers also use "delta"
+// for structured, non-text events. They must never become answer text.
 func interpretIntelligenceStream(body string, interpret func(string) IntelligencePoint) IntelligencePoint {
+	body = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\uFEFF"))
+	issue := func(detail string) IntelligencePoint { return IntelligencePoint{Status: "red", Detail: detail} }
+	if body == "" {
+		return issue("empty_response")
+	}
+	if strings.HasPrefix(body, "{") {
+		var r intelligenceResponse
+		if json.Unmarshal([]byte(body), &r) != nil {
+			return issue("invalid_response:json")
+		}
+		if r.Type != "" && r.Type != "response" {
+			return issue("response_error")
+		}
+		text, why := r.answer()
+		if why != "" {
+			return issue(why)
+		}
+		if strings.TrimSpace(text) == "" {
+			return issue("empty_response")
+		}
+		return interpret(text)
+	}
 	items := make(map[int]*intelligenceStreamItem)
 	var completed *intelligenceResponse
 	var problem string
@@ -101,22 +145,49 @@ func interpretIntelligenceStream(body string, interpret func(string) Intelligenc
 		if problem != "" {
 			return
 		}
-		var frame intelligenceStreamFrame
-		if json.Unmarshal(data, &frame) != nil {
-			problem = "invalid_response"
-			return
-		}
 		switch eventType {
-		case "response.completed", "response.done":
-			if frame.Response == nil || completed != nil {
-				problem = "invalid_response"
-			}
-			completed = frame.Response
 		case "error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 			problem = "response_error"
+		case "response.completed", "response.done":
+			var frame struct {
+				Response *intelligenceResponse `json:"response"`
+				Error    json.RawMessage       `json:"error"`
+			}
+			if json.Unmarshal(data, &frame) != nil || frame.Response == nil {
+				problem = "invalid_response:termination"
+				return
+			}
+			if len(frame.Error) > 0 && string(frame.Error) != "null" {
+				problem = "response_error"
+				return
+			}
+			next := frame.Response
+			if completed != nil {
+				a, aErr := completed.answer()
+				b, bErr := next.answer()
+				if aErr != "" || bErr != "" {
+					problem = "response_error"
+					return
+				}
+				// A gateway can send both completed and done. Never combine two
+				// different response IDs or accept conflicting terminal answers.
+				if completed.ID != next.ID || (a != b && ((a != "" && b != "") || next.ID == "")) {
+					problem = "invalid_response:conflicting_end"
+					return
+				}
+				if b == "" {
+					return
+				}
+			}
+			completed = next
 		case "response.output_text.delta", "response.output_text.done", "response.output_item.done":
+			var frame intelligenceStreamFrame
+			if json.Unmarshal(data, &frame) != nil {
+				problem = "invalid_response:text_frame"
+				return
+			}
 			if completed != nil || frame.OutputIndex < 0 || frame.ContentIndex < 0 {
-				problem = "invalid_response"
+				problem = "invalid_response:sequence"
 				return
 			}
 			item := items[frame.OutputIndex]
@@ -125,6 +196,24 @@ func interpretIntelligenceStream(body string, interpret func(string) Intelligenc
 				items[frame.OutputIndex] = item
 			}
 			item.observe(eventType, &frame)
+		case "ping", "keepalive", "heartbeat":
+			return
+		default:
+			if string(data) == "ping" || string(data) == "[PING]" {
+				return
+			}
+			if !json.Valid(data) {
+				problem = "invalid_response:malformed_event"
+				return
+			}
+			if eventType == "" {
+				var unknown struct {
+					Error json.RawMessage `json:"error"`
+				}
+				if json.Unmarshal(data, &unknown) != nil || (len(unknown.Error) > 0 && string(unknown.Error) != "null") {
+					problem = "response_error"
+				}
+			}
 		}
 	})
 	if problem != "" {
@@ -135,7 +224,7 @@ func interpretIntelligenceStream(body string, interpret func(string) Intelligenc
 		if bodyHasSSEFraming([]byte(body)) {
 			return IntelligencePoint{Status: "red", Detail: "stream_incomplete"}
 		}
-		return IntelligencePoint{Status: "red", Detail: "invalid_response"}
+		return issue("invalid_response:unframed")
 	}
 	text, problem := completed.answer()
 	if problem != "" {

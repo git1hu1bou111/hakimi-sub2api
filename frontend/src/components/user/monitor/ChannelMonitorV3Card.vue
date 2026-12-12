@@ -33,9 +33,6 @@
       </div>
     </div>
 
-    <p v-if="rawSuccess" class="mt-2 text-[11px] text-gray-500 dark:text-gray-400" :title="t('channelMonitorV3.availabilityHint')">
-      {{ t('channelMonitorV3.sampleSuccess', { value: rawSuccess }) }}
-    </p>
     <p v-if="olderMetricPoint" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('channelMonitorV3.metricsPoint', { time: olderMetricPoint }) }}</p>
     <p v-if="!timelineWindow.trailing" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ speedBucket ? t('channelMonitorV3.speedPoint', { time: formatPoint(speedBucket) }) : t('channelMonitorV3.noSpeedPoint') }}</p>
 
@@ -104,10 +101,6 @@ const cacheRate = computed(() => {
   return formatMonitorPercent(cacheRateForDisplay(metrics.cache_rate_warm || metrics.cache_rate, props.row.cache_rate_display_cap))
 })
 const availabilityPercent = computed(() => latestMetrics.value ? (1 - latestMetrics.value.error_rate) * 100 : null)
-const rawSuccess = computed(() => {
-  const rate = latestMetrics.value?.success_rate
-  return typeof rate === 'number' && Number.isFinite(rate) ? formatMonitorPercent(rate) : ''
-})
 const successRate = computed(() => availabilityPercent.value == null ? '—' : formatMonitorPercent(availabilityPercent.value / 100))
 const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
 const monitorStatus = computed<MonitorStatus | null>(() => {

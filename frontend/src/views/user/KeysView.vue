@@ -403,9 +403,14 @@
 
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1">
-              <button v-if="supportsIntelligence(row)" class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-emerald-600 transition-colors hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-900/20" @click="intelligenceKey = row">
-                <Icon name="sparkles" size="sm" />
-                <span class="text-xs">智商测试</span>
+              <button
+                v-if="supportsFingerprint(row)"
+                type="button"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-emerald-600 transition-colors hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-900/20"
+                @click="fingerprintKey = row"
+              >
+                <Icon name="beaker" size="sm" />
+                <span class="whitespace-nowrap text-xs">{{ t('keys.fingerprint.title') }}</span>
               </button>
               <!-- Use Key Button -->
               <button
@@ -1094,7 +1099,7 @@
     />
 
     <!-- Use Key Modal -->
-    <IntelligenceTestModal v-if="intelligenceKey" :show="true" :api-key="intelligenceKey" @close="intelligenceKey = null" />
+    <FingerprintTestModal v-if="fingerprintKey" :show="true" :api-key="fingerprintKey" @close="fingerprintKey = null" />
     <UseKeyModal
       :show="showUseKeyModal"
       :api-key="selectedKey?.key || ''"
@@ -1215,11 +1220,11 @@
 </template>
 
 <script setup lang="ts">
-import IntelligenceTestModal from '@/components/keys/IntelligenceTestModal.vue'
+import FingerprintTestModal from '@/components/keys/IntelligenceTestModal.vue'
 import KeyGroupHealth from '@/components/keys/KeyGroupHealth.vue'
 import { useKeyGroupHealth } from '@/composables/useKeyGroupHealth'
 import { isChannelMonitorV2Mode } from '@/utils/featureFlags'
-import { supportsIntelligence } from '@/api/intelligence'
+import { supportsFingerprint } from '@/api/intelligence'
 	import { ref, reactive, computed, watch, onMounted, onUnmounted, type ComponentPublicInstance } from 'vue'
 	import { useI18n } from 'vue-i18n'
 	import { useAppStore } from '@/stores/app'
@@ -1426,7 +1431,7 @@ const showDeleteDialog = ref(false)
 const showResetQuotaDialog = ref(false)
 const showResetRateLimitDialog = ref(false)
 const showUseKeyModal = ref(false)
-const intelligenceKey = ref<ApiKey | null>(null)
+const fingerprintKey = ref<ApiKey | null>(null)
 const showColumnDropdown = ref(false)
 const pendingCcsRow = ref<ApiKey | null>(null)
 const selectingCodexTransport = computed(() => pendingCcsRow.value?.group?.platform === 'openai')

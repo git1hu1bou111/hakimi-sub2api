@@ -3,7 +3,7 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <span class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ t('channelMonitorV3.intelligence.title') }}</span>
       <span class="inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 dark:text-gray-300" role="status">
-        <i v-if="!['red', 'unknown', 'stale'].includes(latest.status)" class="h-2 w-2 rounded-full" :class="colors[latest.status]" aria-hidden="true" />
+        <i v-if="!['unknown', 'stale'].includes(latest.status)" class="h-2 w-2 rounded-full" :class="colors[latest.status]" aria-hidden="true" />
         {{ statusLabel }}
       </span>
     </div>
@@ -11,9 +11,6 @@
       <template v-if="uptime">{{ uptime.model }} · <template v-if="uptime.reasoning_effort">{{ uptime.reasoning_effort }} · </template> </template>
       <template v-if="uptime?.source === 'account'">{{ t('channelMonitorV3.intelligence.accountSource', { minutes: Math.round(uptime.interval_seconds / 60) }) }} · </template>
       {{ slotDuration }}
-    </p>
-    <p v-if="latest.counts" class="mt-1 text-[11px] tabular-nums text-gray-600 dark:text-gray-300">
-      {{ t('channelMonitorV3.intelligence.coverage', latest.counts) }}
     </p>
     <div class="v3-timeline-bars mt-2">
       <span v-for="(bar, index) in bars" :key="bar.start" role="img"
@@ -29,7 +26,7 @@
       {{ t('channelMonitorV3.intelligence.historyUnavailable') }}
     </p>
     <div class="mt-1.5 flex flex-wrap justify-between gap-x-2 text-[10px] text-gray-500 dark:text-gray-400">
-      <span>{{ activeIndex == null || !bars[activeIndex] ? t('channelMonitorV3.intelligence.answerLegend') : bars[activeIndex].title }}</span>
+      <span>{{ activeIndex == null || !bars[activeIndex] ? t('channelMonitorV3.intelligence.legend') : bars[activeIndex].title }}</span>
       <time v-if="latest.at !== undefined" :datetime="new Date(latest.at).toISOString()">
         {{ t('channelMonitorV3.intelligence.lastCheck', { time: dateTime.format(latest.at) }) }}
       </time>
@@ -42,7 +39,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { IntelligenceAnswerBucket, IntelligenceUptime } from '@/api/channelMonitorV2'
 import {
-  coverageOf, fingerprintColors as colors, fingerprintReason, fingerprintState,
+  fingerprintColors as colors, fingerprintReason, fingerprintState,
   latestFingerprint, useFingerprintClock, type FingerprintState,
 } from './fingerprintDisplay'
 import { minuteMs, type PassiveTimelineWindow } from './passiveTimeline'
@@ -82,21 +79,11 @@ const bars = computed(() => {
     const at = start + index * step
     const answer = answers.get(at)
     const interval = `${dateTime.value.format(at)} – ${dateTime.value.format(at + step - 1)}`
-    let status: FingerprintState = 'unknown'
-    let outcome = t(historyAvailable.value ? 'channelMonitorV3.intelligence.noAnswer' : 'channelMonitorV3.intelligence.historyUnavailable')
-    if (answer) {
-      const counts = coverageOf(answer)
-      const base = answer.failed > 0 ? 'yellow' : answer.passed > 0 ? 'green' : answer.detail ? 'red' : 'unknown'
-      status = fingerprintState(answer, base)
-      if (counts) {
-        const reason = status === 'partial' && answer.detail && answer.detail !== 'partial' ? ' · ' + label('red', answer.detail) : ''
-        outcome = label(status, answer.detail) + reason + ' · ' + t('channelMonitorV3.intelligence.coverage', counts)
-      } else if (status === 'red') {
-        outcome = label(status, answer.detail)
-      } else if (status !== 'unknown') {
-        outcome = t('channelMonitorV3.intelligence.answerCounts', { passed: answer.passed, failed: answer.failed })
-      }
-    }
+    // A returned bucket represents an attempted check. Missing buckets stay empty.
+    const status = answer ? fingerprintState(answer, 'red') : 'unknown'
+    const outcome = answer
+      ? label(status, answer.detail)
+      : t(historyAvailable.value ? 'channelMonitorV3.intelligence.noAnswer' : 'channelMonitorV3.intelligence.historyUnavailable')
     return { start: at, status, title: `${interval} · ${outcome}` }
   })
 })
