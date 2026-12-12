@@ -3,6 +3,7 @@ import vue from '@vitejs/plugin-vue'
 import checker from 'vite-plugin-checker'
 import { resolve } from 'path'
 import { i18nBuildChecks } from './scripts/i18n-build-checks'
+import { initialPreload } from './scripts/initial-preload'
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
@@ -96,6 +97,7 @@ export default defineConfig(({ mode }) => {
         vueTsc: true
       }),
       injectPublicSettings(backendUrl),
+      initialPreload(),
       i18nBuildChecks()
     ],
   resolve: {
@@ -146,6 +148,11 @@ export default defineConfig(({ mode }) => {
             if (id.includes('/@stripe/stripe-js/')) {
               return 'vendor-stripe'
             }
+
+            // The Airwallex SDK preloads two external scripts as soon as it is evaluated.
+            // Keep both the SDK and tracker behind the checkout's dynamic import.
+            if (id.includes('/@airwallex/')) return 'vendor-airwallex'
+            if (id.includes('/driver.js/')) return 'vendor-tour'
 
             // 其他小型第三方库合并
             return 'vendor-misc'

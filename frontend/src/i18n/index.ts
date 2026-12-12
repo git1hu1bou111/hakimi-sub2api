@@ -7,7 +7,14 @@ type LocaleMessages = Record<string, any>
 const LOCALE_KEY = 'sub2api_locale'
 const DEFAULT_LOCALE: LocaleCode = 'en'
 
-const localeLoaders: Record<LocaleCode, () => Promise<{ default: LocaleMessages }>> = {
+type LocaleLoaders = Record<LocaleCode, () => Promise<{ default: LocaleMessages }>>
+const localeLoaders: LocaleLoaders = {
+  en: () => import('./locales/en/base'),
+  zh: () => import('./locales/zh/base')
+}
+
+// The full dictionary reuses the base chunk. Only authenticated admin routes need it.
+const adminLocaleLoaders: LocaleLoaders = {
   en: () => import('./locales/en'),
   zh: () => import('./locales/zh')
 }
@@ -40,17 +47,24 @@ export const i18n = createI18n({
   warnHtmlMessage: false
 })
 
-const loadedLocales = new Set<LocaleCode>()
+const loadedLocales = new Map<LocaleCode, 'base' | 'full'>()
+let adminRoute = false
 
-export async function loadLocaleMessages(locale: LocaleCode): Promise<void> {
-  if (loadedLocales.has(locale)) {
-    return
-  }
+export async function loadLocaleMessages(locale: LocaleCode, includeAdmin = false): Promise<void> {
+  const loaded = loadedLocales.get(locale)
+  if (loaded === 'full' || (loaded === 'base' && !includeAdmin)) return
 
-  const loader = localeLoaders[locale]
-  const module = await loader()
-  i18n.global.setLocaleMessage(locale, module.default)
-  loadedLocales.add(locale)
+  const loader = includeAdmin ? adminLocaleLoaders[locale] : localeLoaders[locale]
+  const messages = await loader()
+  // A slower base request must never replace a full locale loaded during navigation.
+  if (loadedLocales.get(locale) === 'full') return
+  i18n.global.setLocaleMessage(locale, messages.default)
+  loadedLocales.set(locale, includeAdmin ? 'full' : 'base')
+}
+
+export async function prepareRouteLocale(needsAdmin: boolean): Promise<void> {
+  adminRoute = needsAdmin
+  if (needsAdmin) await loadLocaleMessages(getLocale(), true)
 }
 
 export async function initI18n(): Promise<void> {
@@ -64,7 +78,10 @@ export async function setLocale(locale: string): Promise<void> {
     return
   }
 
-  await loadLocaleMessages(locale)
+  const needsAdmin = adminRoute
+  await loadLocaleMessages(locale, needsAdmin)
+  // The user may have entered an admin view while the language was switching.
+  if (!needsAdmin && adminRoute) await loadLocaleMessages(locale, true)
   i18n.global.locale.value = locale
   localStorage.setItem(LOCALE_KEY, locale)
   document.documentElement.setAttribute('lang', locale)

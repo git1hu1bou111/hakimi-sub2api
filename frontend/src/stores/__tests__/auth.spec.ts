@@ -345,6 +345,53 @@ describe('useAuthStore', () => {
   // --- refreshUser ---
 
   describe('refreshUser', () => {
+    it('merges overlapping navigation reads but never caches an explicit refresh', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+      mockGetCurrentUser.mockResolvedValue({ data: fakeUser })
+      await Promise.all([
+        store.refreshUser({ navigation: true }),
+        store.refreshUser({ navigation: true })
+      ])
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      await store.refreshUser({ navigation: true })
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      await store.refreshUser()
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not reuse a failed or expired navigation read', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+      mockGetCurrentUser.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: fakeUser })
+      await expect(store.refreshUser({ navigation: true })).rejects.toThrow('offline')
+      await store.refreshUser({ navigation: true })
+      const now = Date.now()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 6000)
+      try {
+        await store.refreshUser({ navigation: true })
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(3)
+      } finally {
+        clock.mockRestore()
+      }
+    })
+
+    it('does not restore a signed-out profile from a late response', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+      let resolve!: (value: unknown) => void
+      mockGetCurrentUser.mockReturnValueOnce(new Promise(done => { resolve = done }))
+      const late = store.refreshUser({ navigation: true })
+      await store.logout()
+      resolve({ data: fakeUser })
+      await expect(late).rejects.toThrow('Session changed')
+      expect(store.user).toBeNull()
+      expect(localStorage.getItem('auth_user')).toBeNull()
+    })
+
     it('刷新用户数据并更新 localStorage', async () => {
       mockLogin.mockResolvedValue(fakeAuthResponse)
       const store = useAuthStore()

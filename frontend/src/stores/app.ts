@@ -24,6 +24,32 @@ function normalizeDisplayVersion(value: string): string {
     .replace(/^v/i, '')
 }
 
+// Old HTML snapshots may lack a captcha provider, consent policy or key settings.
+// Only the full server payload can replace the initial page's public settings call.
+function canUseBootstrapSettings(config: PublicSettings): boolean {
+  const flags = [
+    'registration_enabled', 'password_reset_enabled', 'passkey_enabled',
+    'login_agreement_enabled', 'turnstile_enabled', 'tencent_captcha_enabled',
+    'aliyun_captcha_enabled', 'backend_mode_enabled', 'linuxdo_oauth_enabled',
+    'dingtalk_oauth_enabled', 'wechat_oauth_enabled', 'wechat_oauth_open_enabled',
+    'wechat_oauth_mp_enabled', 'oidc_oauth_enabled', 'github_oauth_enabled',
+    'google_oauth_enabled', 'hide_ccs_import_button'
+  ] as const
+  return flags.every(key => typeof config[key] === 'boolean') &&
+    typeof config.site_name === 'string' && typeof config.api_base_url === 'string' &&
+    Array.isArray(config.custom_endpoints) &&
+    (!config.turnstile_enabled || !!config.turnstile_site_key) &&
+    (!config.tencent_captcha_enabled || !!(config.tencent_captcha_app_id && config.tencent_captcha_region)) &&
+    (!config.aliyun_captcha_enabled || !!(config.aliyun_captcha_scene_id && config.aliyun_captcha_prefix && config.aliyun_captcha_region)) &&
+    (!config.oidc_oauth_enabled || typeof config.oidc_oauth_provider_name === 'string') &&
+    (!config.login_agreement_enabled || (
+      Array.isArray(config.login_agreement_documents) &&
+      typeof config.login_agreement_mode === 'string' &&
+      typeof config.login_agreement_updated_at === 'string' &&
+      typeof config.login_agreement_revision === 'string'
+    ))
+}
+
 export const useAppStore = defineStore('app', () => {
   // ==================== State ====================
 
@@ -43,6 +69,7 @@ export const useAppStore = defineStore('app', () => {
   const apiBaseUrl = ref<string>('')
   const docUrl = ref<string>('')
   const cachedPublicSettings = ref<PublicSettings | null>(null)
+  let bootstrapSettingsReady = false
   let publicSettingsRequest: Promise<PublicSettings | null> | null = null
 
   // Version cache state
@@ -428,6 +455,7 @@ export const useAppStore = defineStore('app', () => {
    * Clear public settings cache
    */
   function clearPublicSettingsCache(): void {
+    bootstrapSettingsReady = false
     publicSettingsLoaded.value = false
     cachedPublicSettings.value = null
   }
@@ -439,10 +467,23 @@ export const useAppStore = defineStore('app', () => {
    */
   function initFromInjectedConfig(): boolean {
     if (window.__APP_CONFIG__) {
+      bootstrapSettingsReady = canUseBootstrapSettings(window.__APP_CONFIG__)
       applySettings(window.__APP_CONFIG__)
       return true
     }
     return false
+  }
+
+  // A login or key page reached by later SPA navigation must refresh its settings.
+  function fetchPagePublicSettings(): Promise<PublicSettings | null> {
+    return fetchPublicSettings(!bootstrapSettingsReady)
+  }
+
+  // Child mounted hooks have already run when App.vue finishes its first mount.
+  function finishInitialMount(): boolean {
+    const usedBootstrapSettings = bootstrapSettingsReady
+    bootstrapSettingsReady = false
+    return usedBootstrapSettings
   }
 
   // ==================== Return Store API ====================
@@ -502,6 +543,8 @@ export const useAppStore = defineStore('app', () => {
     // Public settings actions
     fetchPublicSettings,
     clearPublicSettingsCache,
-    initFromInjectedConfig
+    initFromInjectedConfig,
+    fetchPagePublicSettings,
+    finishInitialMount
   }
 })

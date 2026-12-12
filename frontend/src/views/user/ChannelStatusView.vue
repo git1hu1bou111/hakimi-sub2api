@@ -5,11 +5,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import { isChannelMonitorV1Mode, isChannelMonitorV2Mode } from '@/utils/featureFlags'
-import ChannelStatusV1View from './ChannelStatusV1View.vue'
-import ChannelStatusV2View from './ChannelStatusV2View.vue'
 import ChannelStatusV3View from './ChannelStatusV3View.vue'
+
+const ChannelStatusV1View = defineAsyncComponent(() => import('./ChannelStatusV1View.vue'))
+const ChannelStatusV2View = defineAsyncComponent(() => import('./ChannelStatusV2View.vue'))
 
 const isV1 = computed(() => isChannelMonitorV1Mode())
 // Keep V2 available as a low-risk rollback/diagnostic view without another backend flag.

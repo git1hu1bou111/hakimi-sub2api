@@ -327,6 +327,67 @@ describe('useAppStore', () => {
   // --- 公开设置 ---
 
   describe('公开设置加载', () => {
+    function initialSettings(): PublicSettings {
+      return createPublicSettings({
+        passkey_enabled: false,
+        login_agreement_enabled: false,
+        tencent_captcha_enabled: false,
+        aliyun_captcha_enabled: false,
+        dingtalk_oauth_enabled: false,
+        wechat_oauth_open_enabled: false,
+        wechat_oauth_mp_enabled: false,
+        turnstile_enabled: true,
+        turnstile_site_key: 'initial-public-site-key'
+      })
+    }
+
+    it('only reuses a complete injection on the initial page and refreshes on later navigation', async () => {
+      const config = initialSettings()
+      window.__APP_CONFIG__ = config
+      const store = useAppStore()
+      store.initFromInjectedConfig()
+      const initial = store.fetchPagePublicSettings()
+      expect(store.finishInitialMount()).toBe(true)
+      await expect(initial).resolves.toEqual(config)
+      expect(getPublicSettings).not.toHaveBeenCalled()
+
+      const next = { ...config, turnstile_site_key: 'new-public-site-key' }
+      vi.mocked(getPublicSettings).mockResolvedValue(next)
+      const pageRequest = store.fetchPagePublicSettings()
+      const layoutRequest = store.fetchPublicSettings()
+      await expect(Promise.all([pageRequest, layoutRequest])).resolves.toEqual([next, next])
+      expect(getPublicSettings).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      { turnstile_site_key: '' },
+      { tencent_captcha_enabled: undefined },
+      { aliyun_captcha_enabled: true, aliyun_captcha_scene_id: '' },
+      { login_agreement_enabled: true, login_agreement_documents: undefined },
+      { custom_endpoints: undefined }
+    ])('refreshes incomplete settings before login or key use: %o', async override => {
+      window.__APP_CONFIG__ = { ...initialSettings(), ...override } as PublicSettings
+      const store = useAppStore()
+      store.initFromInjectedConfig()
+      const next = initialSettings()
+      vi.mocked(getPublicSettings).mockResolvedValue(next)
+      const pageRequest = store.fetchPagePublicSettings()
+      expect(store.finishInitialMount()).toBe(false)
+      await expect(pageRequest).resolves.toEqual(next)
+      expect(getPublicSettings).toHaveBeenCalledOnce()
+    })
+
+    it('keeps setup detection on first run and shares a single request without injection', async () => {
+      const store = useAppStore()
+      expect(store.initFromInjectedConfig()).toBe(false)
+      vi.mocked(getPublicSettings).mockResolvedValue(initialSettings())
+      const layout = store.fetchPublicSettings()
+      const page = store.fetchPagePublicSettings()
+      expect(store.finishInitialMount()).toBe(false)
+      await Promise.all([layout, page])
+      expect(getPublicSettings).toHaveBeenCalledOnce()
+    })
+
     it('并发调用复用并等待同一个请求，包括 force 调用', async () => {
       const deferred = createDeferred<PublicSettings>()
       vi.mocked(getPublicSettings).mockReturnValue(deferred.promise)

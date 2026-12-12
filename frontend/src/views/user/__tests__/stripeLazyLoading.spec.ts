@@ -31,3 +31,14 @@ describe('Stripe lazy-loading contract', () => {
     expect(stripeRule).toBeLessThan(miscFallback)
   })
 })
+
+describe('Airwallex lazy-loading contract', () => {
+  it('keeps the SDK and tracker behind the checkout import', () => {
+    const config = readFrontendFile('vite.config.ts')
+    const split = config.indexOf("id.includes('/@airwallex/')")
+    expect(split).toBeGreaterThan(-1)
+    expect(config.slice(split, config.indexOf("return 'vendor-misc'"))).toContain("return 'vendor-airwallex'")
+    expect(readFrontendFile('src/views/user/AirwallexPaymentView.vue'))
+      .toContain("import('@airwallex/components-sdk')")
+  })
+})

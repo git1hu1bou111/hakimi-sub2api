@@ -142,15 +142,18 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   window.addEventListener('admin-compliance-required', onAdminComplianceRequired)
 
-  // Check if setup is needed
-  try {
-    const status = await getSetupStatus()
-    if (status.needs_setup && route.path !== '/setup') {
-      router.replace('/setup')
-      return
+  // The setup server never injects settings. The /setup route has its own guard.
+  const hasBootstrapSettings = appStore.finishInitialMount()
+  if (!hasBootstrapSettings && route.path !== '/setup') {
+    try {
+      const status = await getSetupStatus()
+      if (status.needs_setup) {
+        router.replace('/setup')
+        return
+      }
+    } catch {
+      // Standalone frontends may not expose the setup endpoint.
     }
-  } catch {
-    // If setup endpoint fails, assume normal mode and continue
   }
 
   // Load public settings into appStore (will be cached for other components)

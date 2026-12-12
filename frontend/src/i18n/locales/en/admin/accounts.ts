@@ -1,5 +1,8 @@
+import shared from '../sharedAdmin'
+
 export default {
     accounts: {
+      ...shared.accounts,
       title: 'Account Management',
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',
@@ -234,29 +237,6 @@ export default {
       accountSchedulingThresholdOverrideValue: 'Account threshold percent',
       accountSchedulingThresholdOverrideDisabledHint:
         'Use 1-100. The account becomes temporarily unschedulable after reaching this usage percent; 100 disables it for this account.',
-      status: {
-        active: 'Active',
-        inactive: 'Inactive',
-        expired: 'Expired',
-        error: 'Error',
-        cooldown: 'Cooldown',
-        paused: 'Paused',
-        limited: 'Limited',
-        rateLimited: 'Rate Limited',
-        overloaded: 'Overloaded',
-        tempUnschedulable: 'Temp Unschedulable',
-        quotaExceeded: 'Quota Exceeded',
-        unschedulable: 'Unschedulable',
-        rateLimitedUntil: 'Rate limited and removed from scheduling. Auto resumes at {time}',
-        rateLimitedAutoResume: 'Auto resumes in {time}',
-        modelRateLimitedUntil: '{model} rate limited until {time}',
-        modelCreditOveragesUntil: '{model} using AI Credits until {time}',
-        creditsExhausted: 'Credits Exhausted',
-        creditsExhaustedUntil: 'AI Credits exhausted, expected recovery at {time}',
-        overloadedUntil: 'Overloaded until {time}',
-        viewTempUnschedDetails: 'View temp unschedulable details',
-        tempUnschedulableUntil: 'Resumes {time}'
-      },
       columns: {
         name: 'Name',
         id: 'Account ID',
@@ -416,14 +396,7 @@ export default {
       },
       allPrivacyModes: 'All Privacy States',
       privacyUnset: 'Unset',
-      privacyTrainingOff: 'Training data sharing disabled',
-      privacyCfBlocked: 'Blocked by Cloudflare, training may still be on',
-      privacyFailed: 'Failed to disable training',
-      privacyAntigravitySet: 'Telemetry and marketing emails disabled',
-      privacyAntigravityFailed: 'Privacy setting failed',
       setPrivacy: 'Set Privacy',
-      subscriptionAbnormal: 'Abnormal',
-      subscriptionExpires: 'Expires',
       // Capacity status tooltips
       capacity: {
         windowCost: {
@@ -1790,6 +1763,7 @@ export default {
         noData: 'No usage data available for this account'
       },
       usageWindow: {
+        ...shared.accounts.usageWindow,
         statsTitle: '5-Hour Window Usage Statistics',
         statsTitleDaily: 'Daily Usage Statistics',
         geminiProDaily: 'Pro',
@@ -1830,8 +1804,6 @@ export default {
         quotaRefreshFailedUnknown: 'Refresh failed. Current quota is unknown.',
         quotaObservedAt: 'Quota observed: ',
         quotaObservationUnknown: 'Unknown (cached)',
-        estimatedTotalCost: 'Est. total ${cost}',
-        estimatedTotalCostTooltip: 'Estimated total cost at 100% utilization, based on current window cost and utilization'
       },
       openaiReferral: {
         available: 'Invites left',

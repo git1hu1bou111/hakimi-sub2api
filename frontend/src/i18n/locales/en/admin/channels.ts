@@ -1,5 +1,8 @@
+import shared from '../sharedAdmin'
+
 export default {
     availableChannels: {
+      ...shared.availableChannels,
       title: 'Available Channels',
       description: 'Aggregated view: each channel with its linked groups and supported models (wildcards expanded)',
       searchPlaceholder: 'Search channels or models...',
@@ -21,29 +24,6 @@ export default {
         upstream: 'Upstream model',
         channel_mapped: 'Channel-mapped model'
       },
-      pricing: {
-        billingMode: 'Billing Mode',
-        billingModeToken: 'Per Token',
-        billingModePerRequest: 'Per Request',
-        billingModeImage: 'Per Image',
-        billingModeVideo: 'Per Video',
-        videoPrice: 'Video Price',
-        unitPerSecond: '/ second',
-        inputPrice: 'Input',
-        outputPrice: 'Output',
-        cacheWritePrice: 'Cache Write',
-        cacheWrite5mPrice: 'Cache Write (5m)',
-        cacheWrite30mPrice: 'Cache Write (30m)',
-        cacheWrite12hHint: 'Leave empty to use the generic cache-write price. Applies only to reported OpenAI 12h writes.',
-        cacheWrite1hPrice: 'Cache Write (1h)',
-        cacheWrite12hPrice: 'Cache Write (12h)',
-        cacheReadPrice: 'Cache Read',
-        imageOutputPrice: 'Image Output',
-        perRequestPrice: 'Per Request',
-        intervals: 'Tiered Pricing',
-        unitPerMillion: '/ 1M tokens',
-        unitPerRequest: '/ request'
-      }
     },
 
     // Channel Management

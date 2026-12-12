@@ -1,5 +1,8 @@
+import shared from '../sharedAdmin'
+
 export default {
     accounts: {
+      ...shared.accounts,
       title: '账号管理',
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
@@ -260,14 +263,7 @@ export default {
       },
       allPrivacyModes: '全部Privacy状态',
       privacyUnset: '未设置',
-      privacyTrainingOff: '已关闭训练数据共享',
-      privacyCfBlocked: '被 Cloudflare 拦截，训练可能仍开启',
-      privacyFailed: '关闭训练数据共享失败',
-      privacyAntigravitySet: '已关闭遥测和营销邮件',
-      privacyAntigravityFailed: '隐私设置失败',
       setPrivacy: '设置隐私',
-      subscriptionAbnormal: '异常',
-      subscriptionExpires: '到期',
       // 容量状态提示
       capacity: {
         windowCost: {
@@ -479,29 +475,6 @@ export default {
       accountSchedulingThresholdOverrideValue: '账号阈值百分比',
       accountSchedulingThresholdOverrideDisabledHint:
         '1-100，达到该用量百分比后临时不可调度；100 表示禁用当前账号自动停调。',
-      status: {
-        active: '正常',
-        inactive: '停用',
-        expired: '已过期',
-        error: '错误',
-        cooldown: '冷却中',
-        paused: '暂停',
-        limited: '限流',
-        rateLimited: '限流中',
-        overloaded: '过载中',
-        tempUnschedulable: '临时不可调度',
-        quotaExceeded: '配额超限',
-        unschedulable: '不可调度',
-        rateLimitedUntil: '限流中，当前不参与调度，预计 {time} 自动恢复',
-        rateLimitedAutoResume: '{time} 自动恢复',
-        modelRateLimitedUntil: '{model} 限流至 {time}',
-        modelCreditOveragesUntil: '{model} 正在使用 AI Credits，至 {time}',
-        creditsExhausted: '积分已用尽',
-        creditsExhaustedUntil: 'AI Credits 已用尽，预计 {time} 恢复',
-        overloadedUntil: '负载过重，重置时间：{time}',
-        viewTempUnschedDetails: '查看临时不可调度详情',
-        tempUnschedulableUntil: '预计 {time} 恢复'
-      },
       tempUnschedulable: {
         title: '临时不可调度',
         neverTitle: '永不临时不可调度',
@@ -558,6 +531,7 @@ export default {
         }
       },
       usageWindow: {
+        ...shared.accounts.usageWindow,
         statsTitle: '5小时窗口用量统计',
         statsTitleDaily: '每日用量统计',
         geminiProDaily: 'Pro',
@@ -598,8 +572,6 @@ export default {
         quotaRefreshFailedUnknown: '刷新失败，当前额度未知。',
         quotaObservedAt: '额度采样时间：',
         quotaObservationUnknown: '未知（历史缓存）',
-        estimatedTotalCost: '预计总费用 ${cost}',
-        estimatedTotalCostTooltip: '根据当前窗口费用和使用率估算达到 100% 使用率时的总费用'
       },
       openaiReferral: {
         available: '可邀请',

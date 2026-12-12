@@ -101,12 +101,16 @@ export const useAuthStore = defineStore('auth', () => {
 
   // ==================== Actions ====================
 
+  // A cold route import can finish just after the session check. Allow the
+  // landing page to consume that read once. Explicit balance refreshes bypass it.
+  let navigationRead: { session: string; request: Promise<User>; finishedAt?: number } | undefined
+
   /**
    * Initialize auth state from localStorage
    * Call this on app startup to restore session
    * Also starts auto-refresh and immediately fetches latest user data
    */
-  function checkAuth(): void {
+  function checkAuth(options?: { onlyIfChanged?: boolean }): void {
     const savedToken = localStorage.getItem(AUTH_TOKEN_KEY)
     const savedUser = localStorage.getItem(AUTH_USER_KEY)
     const savedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY)
@@ -114,6 +118,7 @@ export const useAuthStore = defineStore('auth', () => {
     pendingAuthSession.value = getPersistedPendingAuthSession()
 
     if (savedToken && savedUser) {
+      if (options?.onlyIfChanged && savedToken === token.value && user.value) return
       try {
         token.value = savedToken
         user.value = JSON.parse(savedUser)
@@ -121,7 +126,7 @@ export const useAuthStore = defineStore('auth', () => {
         tokenExpiresAt.value = savedExpiresAt ? parseInt(savedExpiresAt, 10) : null
 
         // Immediately refresh user data from backend (async, don't block)
-        refreshUser().catch((error) => {
+        refreshUser({ navigation: true }).catch((error) => {
           console.error('Failed to refresh user on init:', error)
         })
 
@@ -297,6 +302,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function setAuthFromResponse(response: AuthResponse): void {
+    navigationRead = undefined
     // Store token and user
     token.value = response.access_token
 
@@ -355,6 +361,7 @@ export const useAuthStore = defineStore('auth', () => {
    * @param newToken - 后端签发的 JWT access token
    */
   async function setToken(newToken: string): Promise<User> {
+    navigationRead = undefined
     // Clear any previous state first (avoid mixing sessions)
     // Note: Don't clear localStorage here as OAuth callback may have set refresh_token
     stopAutoRefresh()
@@ -432,13 +439,33 @@ export const useAuthStore = defineStore('auth', () => {
    * @returns Promise resolving to the updated user
    * @throws Error if not authenticated or request fails
    */
-  async function refreshUser(): Promise<User> {
+  async function refreshUser(options?: { navigation?: boolean }): Promise<User> {
     if (!token.value) {
       throw new Error('Not authenticated')
     }
+    const session = token.value
+    if (options?.navigation && navigationRead?.session === session) {
+      const { request, finishedAt } = navigationRead
+      if (finishedAt === undefined) return request
+      navigationRead = undefined
+      if (Date.now() - finishedAt < 5000) return request
+    }
+    const request = fetchProfile(session)
+    navigationRead = options?.navigation ? { session, request } : undefined
+    try {
+      const profile = await request
+      if (navigationRead?.request === request) navigationRead.finishedAt = Date.now()
+      return profile
+    } catch (error) {
+      if (navigationRead?.request === request) navigationRead = undefined
+      throw error
+    }
+  }
 
+  async function fetchProfile(session: string): Promise<User> {
     try {
       const response = await authAPI.getCurrentUser()
+      if (token.value !== session) throw new Error('Session changed during profile refresh')
       if (response.data.run_mode) {
         runMode.value = response.data.run_mode
       }
@@ -451,7 +478,7 @@ export const useAuthStore = defineStore('auth', () => {
       return userData
     } catch (error) {
       // If refresh fails with 401, clear auth state
-      if ((error as { status?: number }).status === 401) {
+      if (token.value === session && (error as { status?: number }).status === 401) {
         clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
       }
       throw error
@@ -463,6 +490,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function clearAuth(options?: { preservePendingAuthSession?: boolean }): void {
+    navigationRead = undefined
     // Stop auto-refresh
     stopAutoRefresh()
     // Stop token refresh

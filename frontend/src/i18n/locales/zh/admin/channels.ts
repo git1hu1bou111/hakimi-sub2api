@@ -1,5 +1,8 @@
+import shared from '../sharedAdmin'
+
 export default {
     availableChannels: {
+      ...shared.availableChannels,
       title: '可用渠道',
       description: '按渠道聚合查看关联分组与支持模型（已展开通配符）',
       searchPlaceholder: '搜索渠道或模型...',
@@ -21,29 +24,6 @@ export default {
         upstream: '上游模型',
         channel_mapped: '映射后模型'
       },
-      pricing: {
-        billingMode: '计费模式',
-        billingModeToken: '按 Token',
-        billingModePerRequest: '按次',
-        billingModeImage: '按图片',
-        billingModeVideo: '按视频',
-        videoPrice: '视频单价',
-        unitPerSecond: '/ 秒',
-        inputPrice: '输入',
-        outputPrice: '输出',
-        cacheWritePrice: '缓存写入',
-        cacheWrite5mPrice: '缓存写入（5m）',
-        cacheWrite30mPrice: '缓存写入（30m）',
-        cacheWrite12hHint: '留空沿用通用缓存写入价，仅对上游报告的 OpenAI 12h 写入生效。',
-        cacheWrite1hPrice: '缓存写入（1h）',
-        cacheWrite12hPrice: '缓存写入（12h）',
-        cacheReadPrice: '缓存读取',
-        imageOutputPrice: '图片输出',
-        perRequestPrice: '每次请求',
-        intervals: '阶梯定价',
-        unitPerMillion: '/ 1M token',
-        unitPerRequest: '/ 次'
-      }
     },
 
     // Channel Management

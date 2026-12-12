@@ -55,6 +55,7 @@ vi.mock('@/stores', () => ({
     login2FA: vi.fn()
   }),
   useAppStore: () => ({
+    fetchPagePublicSettings: () => getPublicSettingsMock(),
     showError: vi.fn(),
     showSuccess: vi.fn(),
     showWarning: vi.fn()
@@ -63,7 +64,6 @@ vi.mock('@/stores', () => ({
 
 vi.mock('@/api/auth', () => ({
   buildOAuthLoginStartURL: vi.fn(),
-  getPublicSettings: (...args: unknown[]) => getPublicSettingsMock(...args),
   isTotp2FARequired: vi.fn(() => false),
   isWeChatWebOAuthEnabled: vi.fn(() => false),
   startOAuthLogin: vi.fn()

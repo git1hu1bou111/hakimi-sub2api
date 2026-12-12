@@ -19,14 +19,17 @@ vi.mock('vue-i18n', () => ({
 }))
 vi.mock('@/stores', () => ({
   useAuthStore: () => ({ login, loginWithPasskey: vi.fn(), login2FA: vi.fn(), setToken: vi.fn() }),
-  useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showWarning: vi.fn(), cachedPublicSettings: {}, publicSettingsLoaded: true })
+  useAppStore: () => ({
+    fetchPagePublicSettings: vi.fn().mockResolvedValue({ registration_enabled: false }),
+    showError: vi.fn(), showSuccess: vi.fn(), showWarning: vi.fn(),
+    cachedPublicSettings: {}, publicSettingsLoaded: true
+  })
 }))
 vi.mock('@/api/client', () => ({ apiClient: { post: vi.fn() } }))
 vi.mock('@/api/auth', async () => {
   const actual = await vi.importActual<typeof import('@/api/auth')>('@/api/auth')
   return {
     ...actual,
-    getPublicSettings: vi.fn().mockResolvedValue({ registration_enabled: false }),
     isTotp2FARequired: () => false,
     resolveWeChatOAuthStart: () => ({ mode: 'open' }),
     exchangePendingOAuthCompletion: exchangeCompletion,

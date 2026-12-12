@@ -570,8 +570,8 @@ function initTheme() {
 onMounted(() => {
   initTheme()
 
-  // Check auth state
-  authStore.checkAuth()
+  // The first navigation already restored this session. Pick up a new login from another tab.
+  authStore.checkAuth({ onlyIfChanged: true })
 
   // Ensure public settings are loaded (will use cache if already loaded from injected config)
   if (!appStore.publicSettingsLoaded) {

@@ -71,9 +71,6 @@ vi.mock('@/api', () => ({
     delete: vi.fn(),
     toggleStatus: vi.fn(),
   },
-  authAPI: {
-    getPublicSettings,
-  },
   usageAPI: {
     getDashboardApiKeysUsage,
   },
@@ -88,6 +85,7 @@ vi.mock('@/stores/app', () => ({
     showError,
     showSuccess,
     cachedPublicSettings: monitorSettings,
+    fetchPagePublicSettings: getPublicSettings,
   }),
 }))
 

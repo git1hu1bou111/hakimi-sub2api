@@ -1,6 +1,9 @@
+import shared from '../sharedAdmin'
+
 export default {
     // Dashboard
     dashboard: {
+      ...shared.dashboard,
       title: '管理控制台',
       description: '系统概览与统计数据',
       apiKeys: 'API 密钥',
@@ -17,9 +20,6 @@ export default {
       todayCost: '今日消费',
       totalCost: '总消费',
       newUsersToday: '今日新增用户',
-      actual: '实际',
-      standard: '标准',
-      accountCost: '成本',
       todayTokens: '今日 Token',
       totalTokens: '总 Token',
       input: '输入',
@@ -32,33 +32,10 @@ export default {
       ok: '正常',
       err: '错误',
       create: '创建',
-      timeRange: '时间范围',
-      granularity: '粒度',
-      day: '按天',
-      hour: '按小时',
-      modelDistribution: '模型分布',
-      groupDistribution: '分组使用分布',
-      metricTokens: '按 Token',
-      metricActualCost: '按实际消费',
-      tokenUsageTrend: 'Token 使用趋势',
       userUsageTrend: '用户使用趋势（Top 12）',
-      noDataAvailable: '暂无数据',
-      model: '模型',
-      group: '分组',
-      noGroup: '无分组',
-      requests: '请求',
-      tokens: 'Token',
       cache: '缓存',
       recentUsage: '最近使用',
       actualSpending: '实际消费 ($)',
-      viewModelDistribution: '模型分布',
-      viewSpendingRanking: '用户消费榜',
-      spendingRankingTitle: '用户消费榜',
-      spendingRankingUser: '用户',
-      spendingRankingRequests: '请求',
-      spendingRankingTokens: 'Token',
-      spendingRankingSpend: '消费',
-      spendingRankingOther: '其他',
       spendingRankingUsage: '用量',
       spendShort: '消费',
       requestsShort: '请求',
@@ -78,7 +55,6 @@ export default {
       groupPricingDesc: '设置批量折扣和冻结比例',
       systemSettings: '系统设置',
       configureSystem: '配置系统设置',
-      failedToLoad: '加载仪表盘数据失败'
     },
 
     backup: {
@@ -494,6 +470,7 @@ export default {
 
     // Users Management
     users: {
+      ...shared.users,
       title: '用户管理',
       description: '管理用户账户和权限',
       createUser: '创建用户',
@@ -596,14 +573,11 @@ export default {
       publicGroupCount: '+{count} 公开',
       exclusiveLabel: '专属',
       publicLabel: '公开',
-      daysRemaining: '{days}天',
-      expired: '已过期',
       disable: '禁用',
       enable: '启用',
       disableUser: '禁用用户',
       enableUser: '启用用户',
       viewApiKeys: '查看 API 密钥',
-      groups: '分组',
       apiKeys: 'API密钥',
       userApiKeys: '用户 API 密钥',
       noApiKeys: '此用户暂无 API 密钥',
@@ -626,10 +600,6 @@ export default {
       failedToToggle: '更新用户状态失败',
       failedToLoadApiKeys: '加载用户 API 密钥失败',
       deleteConfirm: "确定要删除用户 '{email}' 吗？此操作无法撤销。",
-      roles: {
-        admin: '管理员',
-        user: '用户'
-      },
       form: {
         emailLabel: '邮箱',
         emailPlaceholder: '请输入邮箱',
@@ -743,7 +713,6 @@ export default {
       totalRecharged: '总充值',
       // Settings Dropdowns
       filterSettings: '筛选设置',
-      columnSettings: '列设置',
       filterValue: '输入值',
       // User Attributes
       attributes: {
@@ -844,6 +813,7 @@ export default {
 
     // Groups Management
     groups: {
+      ...shared.groups,
       title: '分组管理',
       description: '管理 API 密钥分组和费率配置',
       searchGroups: '搜索分组...',
@@ -997,9 +967,7 @@ export default {
       exclusiveFilter: '专属',
       nonExclusive: '公开',
       public: '公开',
-      rateAndAccounts: '{rate}x 费率 · {count} 个账号',
       accountsCount: '{count} 个账号',
-      rateLabel: '倍率',
       accountFilters: {
         title: '账号过滤控制',
         oauthOnly: '仅允许 OAuth 账号',

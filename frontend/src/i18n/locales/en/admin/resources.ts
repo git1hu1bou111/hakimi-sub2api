@@ -1,3 +1,5 @@
+import shared from '../sharedAdmin'
+
 export default {
     scheduledTests: {
       title: 'Scheduled Tests',
@@ -243,6 +245,7 @@ export default {
 
     // Redeem Codes
     redeem: {
+      ...shared.redeem,
       title: 'Redeem Code Management',
       description: 'Generate and manage redeem codes',
       generateCodes: 'Generate Codes',
@@ -267,7 +270,6 @@ export default {
         expiresAt: 'Expires At',
         actions: 'Actions'
       },
-      userPrefix: 'User #{id}',
       exportCsv: 'Export CSV',
       batchUpdate: 'Batch Update',
       batchUpdateTitle: 'Batch Update Redeem Codes',
@@ -513,6 +515,7 @@ export default {
 
     // Usage Records
     usage: {
+      ...shared.usage,
       title: 'Usage Records',
       description: 'View and manage all user usage records',
       userFilter: 'User',
@@ -523,46 +526,16 @@ export default {
       user: 'User',
       username: 'Username',
       account: 'Account',
-      group: 'Group',
       requestId: 'Request ID',
       upstreamRequestId: 'Upstream ID',
-      requestIdCopied: 'Request ID copied',
-      upstreamRequestIdCopied: 'Upstream ID copied',
-      allModels: 'All Models',
       allAccounts: 'All Accounts',
-      allGroups: 'All Groups',
-      allTypes: 'All Types',
-      inputCost: 'Input Cost',
-      outputCost: 'Output Cost',
-      longContext: 'Long context',
-      longContextPricingTooltip: 'Long-context pricing was applied. Input and output rates depend on the pricing tier, not a uniform multiplier.',
-      cacheCreationCost: 'Cache Creation Cost',
-      cacheReadCost: 'Cache Read Cost',
-      inputTokens: 'Input Tokens',
-      outputTokens: 'Output Tokens',
-      cacheCreationTokens: 'Cache Creation Tokens',
-      cacheCreation5mTokens: 'Cache Write',
-      cacheCreation1hTokens: 'Cache Write',
-      cacheReadTokens: 'Cache Read Tokens',
       failedToLoad: 'Failed to load usage records',
-      billingType: 'Billing Type',
-      allBillingTypes: 'All Billing Types',
-      billingTypeBalance: 'Balance',
-      billingTypeSubscription: 'Subscription',
-      billingMode: 'Billing Mode',
-      billingModeToken: 'Token',
-      billingModePerRequest: 'Per Request',
-      billingModeImage: 'Image',
-      billingModeVideo: 'Video',
-      allBillingModes: 'All Billing Modes',
 	  upstreamModelAudit: 'Upstream model audit',
 	  allUpstreamModelAudit: 'All response model states',
 	  upstreamModelMismatchOnly: 'Mismatched only',
 	  upstreamModelMatchedOnly: 'Matched only',
       ipAddress: 'IP',
-      clickToViewBalance: 'Click to view balance history',
       failedToLoadUser: 'Failed to load user info',
-      userDeletedBadge: 'Deleted',
       tokenRanking: {
         subtitle: 'Per-user token usage for the current filters and time range',
         rowHint: "Click to view this user's usage details",
