@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/google/uuid"
 )
 
 const (
@@ -42,11 +41,10 @@ type channelMonitorRuntimeSubscriber interface {
 }
 
 type ChannelMonitorV2Aggregator struct {
-	repo       ChannelMonitorV2Repository
-	db         *sql.DB
-	settings   channelMonitorRuntimeReader
-	instanceID string
-	stopCh     chan struct{}
+	repo     ChannelMonitorV2Repository
+	db       *sql.DB
+	settings channelMonitorRuntimeReader
+	stopCh   chan struct{}
 	// kickCh wakes the loop early after a settings change (buffered 1).
 	kickCh         chan struct{}
 	startOnce      sync.Once
@@ -74,7 +72,6 @@ func NewChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.DB, 
 		repo:          repo,
 		db:            db,
 		settings:      settings,
-		instanceID:    uuid.NewString(),
 		stopCh:        make(chan struct{}),
 		kickCh:        make(chan struct{}, 1),
 		backfillChunk: channelMonitorV2BackfillChunkInit,
@@ -150,6 +147,11 @@ func (s *ChannelMonitorV2Aggregator) kick() {
 }
 
 func (s *ChannelMonitorV2Aggregator) loop() {
+	// Keep leadership between ticks: older gateway roles use this same
+	// advisory key but would otherwise rewrite the minute using their taxonomy.
+	// Only this goroutine owns the pinned session, including during shutdown.
+	leader := channelMonitorWriter{db: s.db}
+	defer leader.release()
 	for {
 		interval := time.Minute
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -159,6 +161,7 @@ func (s *ChannelMonitorV2Aggregator) loop() {
 		})
 		if !runtimeAllowed {
 			cancel()
+			leader.release()
 			if !s.wait(interval) {
 				return
 			}
@@ -167,6 +170,7 @@ func (s *ChannelMonitorV2Aggregator) loop() {
 		if cfg, err := s.repo.GetConfig(ctx); err == nil {
 			if !cfg.Enabled {
 				cancel()
+				leader.release()
 				if !s.wait(interval) {
 					return
 				}
@@ -177,6 +181,16 @@ func (s *ChannelMonitorV2Aggregator) loop() {
 			}
 		}
 		cancel()
+		acquire, done := context.WithTimeout(s.ctx, 3*time.Second)
+		owned := leader.ensure(acquire)
+		done()
+		if !owned {
+			// An older process may still be finishing an overlap refresh.
+			if !s.wait(min(interval, 5*time.Second)) {
+				return
+			}
+			continue
+		}
 		s.runOnce()
 		// Hard gate: never compress bootstrap to multi-Hz ticks. Soft gate: on
 		// repeated failures raise the wait floor (exponential backoff).
@@ -232,14 +246,6 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	// previous 55-second boundary.
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	release, acquired := tryAcquireSingletonLeaderLock(ctx, nil, s.db, channelMonitorV2AggregatorLockKey, s.instanceID, 2*time.Minute)
-	if !acquired {
-		return
-	}
-	if release != nil {
-		defer release()
-	}
-
 	now := time.Now().UTC().Truncate(time.Minute)
 	if err := s.ensureCursor(ctx, now); err != nil {
 		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] load watermark failed: %v", err)
