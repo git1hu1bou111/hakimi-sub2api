@@ -188,6 +188,14 @@ func TestChannelMonitorV2ErrorTaxonomyPriority(t *testing.T) {
 		want string
 	}{
 		{"cyber", ChannelMonitorV2ErrorInput{ErrorType: "cyber_policy", StatusCode: 200}, "content_policy"},
+		{"wrapped session block", ChannelMonitorV2ErrorInput{StatusCode: 502, UpstreamStatusCode: 403, Message: "该会话已被网络安全策略屏蔽，请开启新会话"}, "content_policy"},
+		{"English session block", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "This session is blocked by cyber-security policy, please start a new session"}, "content_policy"},
+		{"session error type", ChannelMonitorV2ErrorInput{StatusCode: 403, ErrorType: "cyber_policy_session_blocked"}, "content_policy"},
+		{"session error code", ChannelMonitorV2ErrorInput{StatusCode: 502, UpstreamStatusCode: 403, Message: `{"error":{"code":"session_blocked_by_cyber_policy"}}`}, "content_policy"},
+		{"ordinary upstream denial", ChannelMonitorV2ErrorInput{StatusCode: 502, UpstreamStatusCode: 403, Message: "access blocked by firewall"}, "upstream_forbidden"},
+		{"generic session error", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "Session expired, please start a new session"}, "upstream_forbidden"},
+		{"different upstream failure", ChannelMonitorV2ErrorInput{StatusCode: 502, UpstreamStatusCode: 503, Message: "This session is blocked by cyber-security policy"}, "upstream_5xx"},
+		{"auth detail", ChannelMonitorV2ErrorInput{StatusCode: 502, UpstreamStatusCode: 401, Message: "该会话已被网络安全策略屏蔽"}, "authentication"},
 		{"auth before forbidden", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "invalid API key"}, "authentication"},
 		{"context", ChannelMonitorV2ErrorInput{Message: "maximum prompt length exceeded"}, "context_limit"},
 		{"unsupported", ChannelMonitorV2ErrorInput{Message: "not supported by any configured account"}, "model_unsupported"},

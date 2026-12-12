@@ -10,18 +10,25 @@ import (
 	"github.com/lib/pq"
 )
 
-// Bound the indexed account scans and rebuild each launch window independently.
-const intelligenceGroupSourceSQL = `SELECT f.checked_at,f.started_at,f.status,f.latency_ms,
- CASE WHEN f.detail LIKE 'timeout%' THEN 'timeout' ELSE '' END
- FROM account_groups ag JOIN channel_monitor_account_fingerprints f ON f.account_id=ag.account_id
- WHERE ag.group_id=$1 AND f.model=$2 AND f.started_at >= $3 AND f.checked_at < $4
- AND f.checked_at >= ag.created_at AND ag.account_id=ANY($5)
- AND f.started_at=date_bin('5 minutes', f.started_at, TIMESTAMPTZ '1970-01-01 00:01:00+00')
- AND NOT EXISTS (SELECT 1 FROM channel_monitor_group_fingerprints old
- WHERE old.group_id=ag.group_id AND old.model=f.model AND old.checked_at=f.checked_at AND old.window_start IS NULL)
- ORDER BY f.started_at,f.account_id`
+// Capture only at launch. A later eligibility change can affect the next
+// window, never the set of accounts contributing to an earlier one.
+const intelligenceMembersSQL = `INSERT INTO channel_monitor_fingerprint_members
+ (group_id,model,window_start,member_ids) VALUES($1,$2,$3,$4)
+ ON CONFLICT (group_id,model,window_start) DO NOTHING`
 
-func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, round time.Time, model string) {
+// The unique account/start/model index ensures each member votes at most once.
+// A one-window grace period allows slow writes. Do not infer old membership
+// from live bindings, and do not join to rows from another launch.
+const intelligenceGroupSourceSQL = `SELECT w.window_start,cardinality(w.member_ids),
+ COALESCE(f.checked_at,w.window_start),COALESCE(f.status,''),COALESCE(f.latency_ms,0),COALESCE(f.detail,'')
+ FROM channel_monitor_fingerprint_members w
+ LEFT JOIN channel_monitor_account_fingerprints f
+ ON f.model=w.model AND f.started_at=w.window_start AND f.account_id=ANY(w.member_ids)
+ AND f.checked_at < w.window_start + interval '10 minutes'
+ WHERE w.group_id=$1 AND w.model=$2 AND w.window_start >= $3 AND w.window_start <= $4
+ ORDER BY w.window_start,f.account_id`
+
+func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, round time.Time, models []string) {
 	if s.accountTest == nil || s.accountTest.accountRepo == nil || s.accountTest.openaiGatewayService == nil || s.db == nil {
 		return
 	}
@@ -32,50 +39,83 @@ func (s *ChannelMonitorIntelligence) aggregateGroup(group IntelligenceGroup, rou
 		return
 	}
 	defer release()
-	accounts, err := s.accountTest.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, group.ID, PlatformOpenAI)
-	if err != nil {
-		slog.Warn("intelligence monitor: list group members failed", "group_id", group.ID)
-		return
-	}
-	gateway := s.accountTest.openaiGatewayService
-	ctx = gateway.withOpenAIGroupPrivacyRequirement(ctx, &group.ID)
-	ids := make([]int64, 0, len(accounts))
-	for i := range accounts {
-		if gateway.eligibleIntelligenceMember(ctx, &accounts[i], group.ID, model) {
-			ids = append(ids, accounts[i].ID)
+	window := fingerprintWindow(round)
+	if round.Sub(window) < IntelligenceInterval {
+		accounts, err := s.accountTest.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, group.ID, PlatformOpenAI)
+		if err != nil {
+			slog.Warn("intelligence monitor: snapshot load failed", "group_id", group.ID)
+		} else {
+			gateway := s.accountTest.openaiGatewayService
+			ctx = gateway.withOpenAIGroupPrivacyRequirement(ctx, &group.ID)
+			for _, model := range models {
+				ids := make([]int64, 0, len(accounts))
+				for i := range accounts {
+					if accounts[i].IsModelSupported(model) && gateway.eligibleIntelligenceMember(ctx, &accounts[i], group.ID, model) {
+						ids = append(ids, accounts[i].ID)
+					}
+				}
+				if _, err = s.db.ExecContext(ctx, intelligenceMembersSQL, group.ID, model, window, pq.Array(ids)); err != nil {
+					slog.Warn("intelligence monitor: snapshot write failed", "group_id", group.ID, "model", model)
+				}
+			}
 		}
 	}
-	if len(ids) == 0 {
-		return
+	for _, model := range models {
+		if err := s.summarizeWindows(ctx, group.ID, model, round); err != nil {
+			slog.Warn("intelligence monitor: aggregate failed", "group_id", group.ID, "model", model, "error", err)
+		}
 	}
-	end := round.UTC().Truncate(IntelligenceInterval)
-	rows, err := s.db.QueryContext(ctx, intelligenceGroupSourceSQL, group.ID, model, end.Add(-IntelligenceSlots*IntelligenceInterval), end, pq.Array(ids))
+}
+
+func (s *ChannelMonitorIntelligence) summarizeWindows(ctx context.Context, id int64, model string, round time.Time) error {
+	// Include the grace deadline itself to flush the last late arrivals.
+	window := fingerprintWindow(round)
+	rows, err := s.db.QueryContext(ctx, intelligenceGroupSourceSQL, id, model, window.Add(-2*fingerprintInterval), window)
 	if err != nil {
-		slog.Warn("intelligence monitor: read account observations failed", "group_id", group.ID)
-		return
+		return err
 	}
 	defer rows.Close()
-	windows := make(map[time.Time][]IntelligencePoint)
+	type groupRound struct {
+		expected int
+		points   []IntelligencePoint
+	}
+	windows := make(map[time.Time]*groupRound)
 	for rows.Next() {
 		var p IntelligencePoint
-		if err := rows.Scan(&p.CheckedAt, &p.WindowStart, &p.Status, &p.LatencyMs, &p.Detail); err != nil {
-			return
+		var n int
+		if err := rows.Scan(&p.WindowStart, &n, &p.CheckedAt, &p.Status, &p.LatencyMs, &p.Detail); err != nil {
+			return err
 		}
-		window := p.WindowStart.UTC()
-		windows[window] = append(windows[window], p)
+		w := p.WindowStart.UTC()
+		if windows[w] == nil {
+			windows[w] = &groupRound{expected: n}
+		}
+		if p.Status != "" {
+			windows[w].points = append(windows[w].points, p)
+		}
 	}
-	if rows.Err() != nil {
-		return
+	if err := rows.Err(); err != nil {
+		return err
 	}
-	for _, points := range windows {
-		point, ok := summarizeAccountIntelligence(points, len(ids), nil)
-		if !ok {
+	for w, g := range windows {
+		// Never publish a partial result just because the other accounts
+		// are still answering. Close on a full sample or on window end.
+		if len(g.points) < g.expected && round.Before(w.Add(fingerprintInterval)) {
 			continue
 		}
-		if err := s.repo.Save(ctx, model, group.ID, point); err != nil {
-			slog.Warn("intelligence monitor: save account summary failed", "group_id", group.ID)
+		point, ok := summarizeAccountIntelligence(g.points, g.expected, nil)
+		if !ok {
+			reason := "missing"
+			if g.expected == 0 {
+				reason = "no_members"
+			}
+			point = IntelligencePoint{WindowStart: w, CheckedAt: w, Status: "red", Detail: reason, Expected: g.expected, Unavailable: g.expected}
+		}
+		if err := s.repo.Save(ctx, model, id, point); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (s *OpenAIGatewayService) eligibleIntelligenceMember(ctx context.Context, account *Account, groupID int64, model string) bool {
@@ -86,6 +126,27 @@ func (s *OpenAIGatewayService) eligibleIntelligenceMember(ctx context.Context, a
 	return !vetoed
 }
 
+// FingerprintReason is a strict public allowlist. Never forward model
+// predictions, HTTP bodies, prompts, or raw per-attempt diagnostics.
+func FingerprintReason(detail string) string {
+	reason, _, _ := strings.Cut(detail, ":")
+	reason, _, _ = strings.Cut(reason, "_after_retry_")
+	switch reason {
+	case "mixed", "partial", "missing", "no_members", "not_model", "no_reference", "challenge_error", "capacity_busy", "unavailable":
+		return reason
+	case "timeout", "timeout_or_read_error", "budget_exhausted", "insufficient_samples", "insufficient_answers",
+		"unconfirmed_mismatch", "conflicting_predictions", "unconfirmed", "invalid_response", "empty_response", "response_too_large", "stream_incomplete",
+		"response_error", "network_error", "unscorable", "request_error":
+		return reason
+	case "match", "mismatch", "account_fingerprint_match", "all_accounts_fingerprint_mismatch", "":
+		return ""
+	}
+	if strings.HasPrefix(reason, "http_") {
+		return "response_error"
+	}
+	return "unavailable"
+}
+
 func summarizeAccountIntelligence(points []IntelligencePoint, members int, last *IntelligencePoint) (IntelligencePoint, bool) {
 	var newest IntelligencePoint
 	for _, p := range points {
@@ -93,28 +154,47 @@ func summarizeAccountIntelligence(points []IntelligencePoint, members int, last 
 			newest = p
 		}
 	}
-	if members == 0 || newest.CheckedAt.IsZero() || (last != nil && !newest.CheckedAt.After(last.CheckedAt)) {
+	if members <= 0 || newest.CheckedAt.IsZero() || (last != nil && !newest.CheckedAt.After(last.CheckedAt)) {
 		return IntelligencePoint{}, false
 	}
+	result := IntelligencePoint{WindowStart: newest.WindowStart, CheckedAt: newest.CheckedAt, LatencyMs: newest.LatencyMs, Expected: members, Status: "red"}
 	slot := newest.CheckedAt.Truncate(IntelligenceInterval)
-	allWrong := len(points) == members
-	detail := "unavailable"
+	var cause string
 	for _, p := range points {
-		if p.Status != "yellow" || !p.WindowStart.Equal(newest.WindowStart) {
-			allWrong = false
-		}
 		if !p.WindowStart.Equal(newest.WindowStart) || (p.WindowStart.IsZero() && p.CheckedAt.Before(slot)) {
 			continue
 		}
-		if p.Status == "green" {
-			return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: p.LatencyMs, Status: "green", Detail: "account_fingerprint_match"}, true
-		}
-		if p.Status == "red" && strings.HasPrefix(p.Detail, "timeout") {
-			detail = "timeout"
+		switch p.Status {
+		case "green":
+			result.Passed++
+		case "yellow":
+			result.Failed++
+		default:
+			reason := FingerprintReason(p.Detail)
+			if reason == "" {
+				reason = "unavailable"
+			}
+			if cause == "" {
+				cause = reason
+			} else if cause != reason {
+				cause = "unavailable"
+			}
 		}
 	}
-	if allWrong {
-		return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: newest.LatencyMs, Status: "yellow", Detail: "all_accounts_fingerprint_mismatch"}, true
+	result.Unavailable = members - result.Passed - result.Failed
+	switch {
+	case result.Passed == members:
+		result.Status, result.Detail = "green", "account_fingerprint_match"
+	case result.Failed == members:
+		result.Status, result.Detail = "yellow", "all_accounts_fingerprint_mismatch"
+	case result.Passed > 0 && result.Failed > 0:
+		result.Detail = "mixed"
+	case result.Passed+result.Failed > 0:
+		result.Detail = "partial"
+	case cause != "":
+		result.Detail = cause
+	default:
+		result.Detail = "missing"
 	}
-	return IntelligencePoint{CheckedAt: newest.CheckedAt, WindowStart: newest.WindowStart, LatencyMs: newest.LatencyMs, Status: "red", Detail: detail}, true
+	return result, true
 }

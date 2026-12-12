@@ -2,6 +2,15 @@ package service
 
 import "strings"
 
+// Match the gateway's explicit, bilingual session refusal only. Other 403s
+// (including generic "blocked", WAF and account access failures) stay visible.
+// The SQL classifier uses these same literals for both facts and drilldown.
+const (
+	ChannelMonitorV2SessionBlockedCN   = "该会话已被网络安全策略屏蔽"
+	ChannelMonitorV2SessionBlockedEN   = "this session is blocked by cyber-security policy"
+	ChannelMonitorV2SessionBlockedCode = "session_blocked_by_cyber_policy"
+)
+
 type ChannelMonitorV2ErrorInput struct {
 	ErrorType          string
 	ErrorOwner         string
@@ -18,7 +27,10 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	owner := strings.ToLower(strings.TrimSpace(input.ErrorOwner))
 	text := strings.ToLower(strings.Join([]string{input.ErrorType, input.ErrorSource, input.Message}, " "))
 
-	if errorType == "cyber_policy" || channelMonitorV2ContainsAny(text, "content policy", "content_policy", "safety policy", "moderation", "blocked keyword") {
+	forbidden := input.UpstreamStatusCode == 403 || (input.UpstreamStatusCode == 0 && input.StatusCode == 403)
+	sessionBlock := forbidden && (errorType == "cyber_policy_session_blocked" || errorType == ChannelMonitorV2SessionBlockedCode ||
+		channelMonitorV2ContainsAny(text, ChannelMonitorV2SessionBlockedCN, ChannelMonitorV2SessionBlockedEN, `"`+ChannelMonitorV2SessionBlockedCode+`"`))
+	if errorType == "cyber_policy" || sessionBlock || channelMonitorV2ContainsAny(text, "content policy", "content_policy", "safety policy", "moderation", "blocked keyword") {
 		return "content_policy"
 	}
 	if input.StatusCode == 401 || input.UpstreamStatusCode == 401 || channelMonitorV2ContainsAny(text, "unauthorized", "invalid api key", "invalid_api_key", "authentication", "api_key_disabled") {

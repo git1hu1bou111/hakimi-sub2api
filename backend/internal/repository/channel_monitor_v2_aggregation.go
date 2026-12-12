@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // Platform is derived from group/account (usage_logs has no provider column on upstream schema).
@@ -167,7 +169,7 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 	if _, err = tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2HistogramSQL, channelMonitorV2PlatformSQL, channelMonitorV2ModelSQL, channelMonitorV2HistogramBoundSQL("latency.value_ms")), start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 histograms: %w", err)
 	}
-	if _, err = tx.ExecContext(ctx, channelMonitorV2ErrorAggregationSQL, start, end); err != nil {
+	if _, err = tx.ExecContext(ctx, channelMonitorV2ErrorAggregationSQL, start, end, service.ChannelMonitorV2TaxonomyVersion); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 errors: %w", err)
 	}
 	if err = r.recomputeFixedRollups(ctx, tx, start, end); err != nil {
@@ -265,6 +267,50 @@ WHEN ` + column + ` <= 300000 THEN 300000 WHEN ` + column + ` <= 600000 THEN 600
 ELSE 2147483647 END`
 }
 
+// Use identical eligibility, composite-platform resolution and classification
+// for minute facts and admin samples. The display message may be truncated,
+// but classification must see the original fields before clipping or redaction.
+const channelMonitorV2ErrorEligibleSQL = `NOT current_error.is_count_tokens
+    AND ` + channelMonitorV2ErrorSampleFilter + `
+    AND (COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')`
+
+const channelMonitorV2ErrorPlatformSQL = `lower(CASE
+      WHEN g.platform = 'composite' THEN COALESCE(NULLIF(TRIM(a.platform), ''), NULLIF(NULLIF(lower(TRIM(current_error.platform)), ''), 'composite'), 'unknown')
+      ELSE COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')
+    END)`
+
+const channelMonitorV2ErrorInputsSQL = `lower(TRIM(COALESCE(current_error.error_type, ''))) AS error_type,
+    lower(TRIM(COALESCE(current_error.error_owner, ''))) AS error_owner, COALESCE(current_error.status_code, 0) AS status_code,
+    COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
+    lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text`
+
+const channelMonitorV2ErrorCategorySQL = `CASE
+    -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
+    WHEN error_type = 'cyber_policy'
+      OR ((upstream_status_code = 403 OR (upstream_status_code = 0 AND status_code = 403))
+          AND (error_type IN ('cyber_policy_session_blocked', '` + service.ChannelMonitorV2SessionBlockedCode + `')
+            OR strpos(text, '` + service.ChannelMonitorV2SessionBlockedCN + `') > 0
+            OR strpos(text, '` + service.ChannelMonitorV2SessionBlockedEN + `') > 0
+            OR strpos(text, '"` + service.ChannelMonitorV2SessionBlockedCode + `"') > 0)
+          AND taxonomy_version >= 2)
+      OR strpos(text, 'content_policy') > 0 OR text LIKE ANY(ARRAY['%content policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
+    WHEN status_code = 401 OR upstream_status_code = 401 OR strpos(text, 'invalid_api_key') > 0 OR strpos(text, 'api_key_disabled') > 0 OR text LIKE ANY(ARRAY['%unauthorized%','%invalid api key%','%authentication%']) THEN 'authentication'
+    WHEN strpos(text, 'max_tokens') > 0 OR text LIKE ANY(ARRAY['%context window%','%context length%','%maximum prompt length%','%too many tokens%']) THEN 'context_limit'
+    WHEN strpos(text, 'invalid_request') > 0 OR strpos(text, 'tool_choice') > 0 OR text LIKE ANY(ARRAY['%failed to deserialize%','%missing required parameter%','%invalid request%']) THEN 'invalid_request'
+    WHEN text LIKE ANY(ARRAY['%does not support the requested model%','%not supported by any configured account%','%model not supported%','%unsupported model%']) THEN 'model_unsupported'
+    WHEN strpos(text, 'group_not_allowed') > 0 OR text LIKE ANY(ARRAY['%group not allowed%','%group access%']) THEN 'group_access'
+    WHEN text LIKE ANY(ARRAY['%run out of credits%','%insufficient balance%','%insufficient quota%','%subscription%','%quota exceeded%','%billing hard limit%']) THEN 'quota_or_balance'
+    WHEN text LIKE ANY(ARRAY['%no available accounts%','%no healthy account%','%no healthy upstream account%','%failover budget exhausted%','%account pool%']) THEN 'account_pool_unavailable'
+    WHEN status_code = 429 OR upstream_status_code = 429 OR strpos(text, 'rate_limit') > 0 OR text LIKE ANY(ARRAY['%rate limit%','%high demand%','%overloaded%','%concurrency limit%','%capacity%']) THEN 'rate_or_capacity'
+    WHEN status_code IN (408,504) OR text LIKE ANY(ARRAY['%timeout%','%deadline exceeded%','%error code: 524%','%gateway time-out%','%gateway timeout%']) THEN 'timeout'
+    WHEN strpos(text, 'stream_read_error') > 0 OR text LIKE ANY(ARRAY['%transport%','%connection reset%','%connection refused%','%tls%','%http2%','%missing terminal event%','%unexpected eof%']) THEN 'transport_or_stream'
+    WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
+    WHEN status_code = 404 OR upstream_status_code = 404 THEN 'not_found'
+    WHEN status_code = 499 OR text LIKE ANY(ARRAY['%client cancelled%','%client canceled%','%context canceled%']) THEN 'client_cancelled'
+    WHEN upstream_status_code >= 500 OR (error_owner = 'provider' AND status_code >= 500) THEN 'upstream_5xx'
+    WHEN status_code >= 500 OR error_type = 'internal' OR error_owner = 'system' THEN 'internal'
+    ELSE 'other' END`
+
 // Error dedup lookback: request_id branch is bounded by chunk start minus 90
 // minutes so candidate_ids never forces a full-history scan of ops_error_logs.
 const channelMonitorV2ErrorAggregationSQL = `
@@ -302,45 +348,20 @@ WITH candidate_ids AS MATERIALIZED (
     -- error facts share the usage facts' platform key. Without this, composite
     -- group errors aggregate under platform 'composite', which is never an
     -- enabled config platform, and are filtered out of every monitor v2 query.
-    lower(CASE
-      WHEN g.platform = 'composite' THEN COALESCE(NULLIF(TRIM(a.platform), ''), NULLIF(NULLIF(lower(TRIM(current_error.platform)), ''), 'composite'), 'unknown')
-      ELSE COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')
-    END) AS platform,
+    ` + channelMonitorV2ErrorPlatformSQL + ` AS platform,
     COALESCE(current_error.group_id, 0) AS group_id,
     COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
-    current_error.user_id, current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
-    COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
-    lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text,
+    current_error.user_id, $3::smallint AS taxonomy_version, ` + channelMonitorV2ErrorInputsSQL + `,
     (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
       OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
     CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts
   FROM eligible_errors current_error
   LEFT JOIN groups g ON g.id = current_error.group_id
   LEFT JOIN accounts a ON a.id = current_error.account_id
-  WHERE NOT current_error.is_count_tokens
-    AND ` + channelMonitorV2ErrorSampleFilter + `
-    AND (COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')
+  WHERE ` + channelMonitorV2ErrorEligibleSQL + `
   ORDER BY COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text), current_error.created_at DESC, current_error.id DESC
 ), classified AS (
-  SELECT *, CASE
-    -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
-    WHEN error_type = 'cyber_policy' OR text LIKE ANY(ARRAY['%content policy%','%content_policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
-    WHEN status_code = 401 OR upstream_status_code = 401 OR text LIKE ANY(ARRAY['%unauthorized%','%invalid api key%','%invalid_api_key%','%authentication%','%api_key_disabled%']) THEN 'authentication'
-    WHEN text LIKE ANY(ARRAY['%context window%','%context length%','%maximum prompt length%','%too many tokens%','%max_tokens%']) THEN 'context_limit'
-    WHEN text LIKE ANY(ARRAY['%failed to deserialize%','%missing required parameter%','%invalid request%','%invalid_request%','%tool_choice%']) THEN 'invalid_request'
-    WHEN text LIKE ANY(ARRAY['%does not support the requested model%','%not supported by any configured account%','%model not supported%','%unsupported model%']) THEN 'model_unsupported'
-    WHEN text LIKE ANY(ARRAY['%group not allowed%','%group_not_allowed%','%group access%']) THEN 'group_access'
-    WHEN text LIKE ANY(ARRAY['%run out of credits%','%insufficient balance%','%insufficient quota%','%subscription%','%quota exceeded%','%billing hard limit%']) THEN 'quota_or_balance'
-    WHEN text LIKE ANY(ARRAY['%no available accounts%','%no healthy account%','%no healthy upstream account%','%failover budget exhausted%','%account pool%']) THEN 'account_pool_unavailable'
-    WHEN status_code = 429 OR upstream_status_code = 429 OR text LIKE ANY(ARRAY['%rate limit%','%rate_limit%','%high demand%','%overloaded%','%concurrency limit%','%capacity%']) THEN 'rate_or_capacity'
-    WHEN status_code IN (408,504) OR text LIKE ANY(ARRAY['%timeout%','%deadline exceeded%','%error code: 524%','%gateway time-out%','%gateway timeout%']) THEN 'timeout'
-    WHEN text LIKE ANY(ARRAY['%transport%','%stream_read_error%','%connection reset%','%connection refused%','%tls%','%http2%','%missing terminal event%','%unexpected eof%']) THEN 'transport_or_stream'
-    WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
-    WHEN status_code = 404 OR upstream_status_code = 404 THEN 'not_found'
-    WHEN status_code = 499 OR text LIKE ANY(ARRAY['%client cancelled%','%client canceled%','%context canceled%']) THEN 'client_cancelled'
-    WHEN upstream_status_code >= 500 OR (error_owner = 'provider' AND status_code >= 500) THEN 'upstream_5xx'
-    WHEN status_code >= 500 OR error_type = 'internal' OR error_owner = 'system' THEN 'internal'
-    ELSE 'other' END AS category
+  SELECT *, ` + channelMonitorV2ErrorCategorySQL + ` AS category
   FROM dedup
   WHERE bucket_start >= $1 AND bucket_start < $2
 ), metric_rows AS (
@@ -357,7 +378,7 @@ WITH candidate_ids AS MATERIALIZED (
   ON CONFLICT (bucket_start, platform, group_id, model, user_id) DO UPDATE SET error_requests = EXCLUDED.error_requests, computed_at = NOW()
 )
 INSERT INTO channel_monitor_v2_error_metrics_1m (bucket_start, platform, group_id, model, error_category, taxonomy_version, error_requests)
-SELECT bucket_start, platform, group_id, model, category, 1, COUNT(*) FROM classified GROUP BY 1,2,3,4,5
+SELECT bucket_start, platform, group_id, model, category, taxonomy_version, COUNT(*) FROM classified GROUP BY 1,2,3,4,5,6
 ON CONFLICT (bucket_start, platform, group_id, model, error_category, taxonomy_version)
 DO UPDATE SET error_requests = EXCLUDED.error_requests`
 

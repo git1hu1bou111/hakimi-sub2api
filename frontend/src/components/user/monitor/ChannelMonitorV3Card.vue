@@ -11,7 +11,7 @@
           <span class="rounded-md bg-primary-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary-700 dark:bg-dark-700 dark:text-gray-300">{{ t('channelMonitorV3.userRate') }} {{ formattedUserRate }}</span>
         </div>
       </div>
-      <span class="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold" :class="statusClass">{{ statusText }}</span>
+      <span class="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold" :class="statusClass" :title="t('channelMonitorV3.healthHint')">{{ statusText }}</span>
     </header>
 
     <div class="mt-5 grid grid-cols-2 gap-2">
@@ -33,6 +33,9 @@
       </div>
     </div>
 
+    <p v-if="rawSuccess" class="mt-2 text-[11px] text-gray-500 dark:text-gray-400" :title="t('channelMonitorV3.availabilityHint')">
+      {{ t('channelMonitorV3.sampleSuccess', { value: rawSuccess }) }}
+    </p>
     <p v-if="olderMetricPoint" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('channelMonitorV3.metricsPoint', { time: olderMetricPoint }) }}</p>
     <p v-if="!timelineWindow.trailing" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ speedBucket ? t('channelMonitorV3.speedPoint', { time: formatPoint(speedBucket) }) : t('channelMonitorV3.noSpeedPoint') }}</p>
 
@@ -43,7 +46,9 @@
       :window="timelineWindow"
       :cache-rate-display-cap="row.cache_rate_display_cap"
     />
-    <ChannelMonitorV3Intelligence v-if="row.platform === 'openai'" :uptime="row.intelligence" :window="timelineWindow" />
+    <template v-if="row.platform === 'openai'">
+      <ChannelMonitorV3Intelligence v-for="view in fingerprintModels(row)" :key="view?.model ?? 'pending'" :uptime="view" :window="timelineWindow" />
+    </template>
   </article>
 </template>
 
@@ -58,6 +63,7 @@ import ProviderIcon from './ProviderIcon.vue'
 import ChannelMonitorV3Timeline from './ChannelMonitorV3Timeline.vue'
 import { latestPassiveBucket, minuteMs, type PassiveTimelineWindow } from './passiveTimeline'
 import ChannelMonitorV3Intelligence from './ChannelMonitorV3Intelligence.vue'
+import { fingerprintModels } from './fingerprintDisplay'
 
 const props = defineProps<{
   row: MonitorMatrixRow
@@ -98,6 +104,10 @@ const cacheRate = computed(() => {
   return formatMonitorPercent(cacheRateForDisplay(metrics.cache_rate_warm || metrics.cache_rate, props.row.cache_rate_display_cap))
 })
 const availabilityPercent = computed(() => latestMetrics.value ? (1 - latestMetrics.value.error_rate) * 100 : null)
+const rawSuccess = computed(() => {
+  const rate = latestMetrics.value?.success_rate
+  return typeof rate === 'number' && Number.isFinite(rate) ? formatMonitorPercent(rate) : ''
+})
 const successRate = computed(() => availabilityPercent.value == null ? '—' : formatMonitorPercent(availabilityPercent.value / 100))
 const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
 const monitorStatus = computed<MonitorStatus | null>(() => {

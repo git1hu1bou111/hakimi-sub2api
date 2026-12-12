@@ -15,7 +15,7 @@ import (
 
 const (
 	ChannelMonitorV2OtherModel      = "__other__"
-	ChannelMonitorV2TaxonomyVersion = 1
+	ChannelMonitorV2TaxonomyVersion = 2
 )
 
 var (
@@ -267,6 +267,7 @@ type ChannelMonitorV2MatrixRow struct {
 	Metrics             ChannelMonitorV2Metric       `json:"metrics"`
 	Health              ChannelMonitorV2Health       `json:"health"`
 	Buckets             []ChannelMonitorV2TrendPoint `json:"buckets"`
+	IntelligenceModels  []*IntelligenceUptime        `json:"intelligence_models,omitempty"`
 	Intelligence        *IntelligenceUptime          `json:"intelligence,omitempty"`
 }
 

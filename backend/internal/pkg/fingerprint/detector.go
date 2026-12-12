@@ -30,6 +30,9 @@ const Pass = "pass"
 const Fail = "fail"
 const Unknown = "unknown"
 
+// RequiredSamples is the size of a complete, calibrated round in the SDK.
+const RequiredSamples = 3
+
 type Verdict struct {
 	Status     string   `json:"status"`
 	Reason     string   `json:"reason"`
@@ -98,29 +101,48 @@ func loadBank() (*Bank, error) {
 }
 
 func (b *Bank) Supports(id string) bool { return b.ids[id] != "" }
+
+// Accepts checks the SDK's minimum-number rule without ranking a single reply.
+// Check this while a failed question can still use its own retry allowance.
+func (b *Bank) Accepts(output lmfpd.Output) bool {
+	a, err := b.detector.Analyze([]lmfpd.Output{output}, true)
+	return err == nil && a != nil && a.UsedOutputs == 1
+}
+
 func (b *Bank) Score(id string, outputs []lmfpd.Output) Verdict {
 	if !b.Supports(id) {
 		return Verdict{Status: Unknown, Reason: "no_reference"}
 	}
+	if len(outputs) < RequiredSamples {
+		return Verdict{Status: Unknown, Reason: "insufficient_samples"}
+	}
+	// Retain SDK trimming of excess numbers. classify also checks the number
+	// actually accepted, since a malformed third reply can yield a partial rank.
 	a, err := b.detector.Analyze(outputs, false)
 	if err != nil {
 		return Verdict{Status: Unknown, Reason: "unscorable"}
 	}
-	return classify(id, a)
+	return classify(b.ids[id], a)
 }
+
 func classify(expected string, a *lmfpd.Analysis) Verdict {
 	v := Verdict{Status: Unknown, Reason: "unscorable"}
 	if a == nil {
 		return v
 	}
-	v.Reason = a.Decision
-	v.Prediction = a.Prediction
-	v.Confidence = a.Probability
-	// A ranking is a binary comparison even when the SDK does not calibrate
-	// confidence for a partial sample. Transport errors do not produce a ranking.
-	if a.Prediction == "" {
+	if a.UsedOutputs < RequiredSamples || a.Decision == "partial" {
+		v.Reason = "insufficient_samples"
 		return v
 	}
+	if a.Decision == "not_model" {
+		v.Reason = "not_model"
+		return v
+	}
+	if a.Decision != "scored" || a.Prediction == "" {
+		return v
+	}
+	v.Prediction = a.Prediction
+	v.Confidence = a.Probability
 	if a.Prediction == expected {
 		v.Status = Pass
 		v.Reason = "match"

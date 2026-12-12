@@ -42,6 +42,7 @@ func TestFingerprintTimeoutRetriesOnlyOutstandingQuestion(t *testing.T) {
 		if recover {
 			require.Equal(t, map[string]int{"one": 1, "two": 2, "three": 1}, calls)
 			require.Empty(t, issue.Status)
+			require.Equal(t, ":valid=3/3:issues=q2=timeout+ok", issue.Detail)
 			require.Len(t, replies, 3)
 			require.Equal(t, "two", replies[1].Text)
 		} else {
@@ -50,11 +51,37 @@ func TestFingerprintTimeoutRetriesOnlyOutstandingQuestion(t *testing.T) {
 			require.Equal(t, "one", replies[0].Text)
 			require.Equal(t, "three", replies[1].Text)
 			require.Equal(t, "red", issue.Status)
-			require.Equal(t, "timeout_after_retry_2", issue.Detail)
+			require.Equal(t, "timeout_after_retry_2:valid=2/3:issues=q2=timeout+timeout", issue.Detail)
 		}
 	}
 	require.Greater(t, fingerprintBudget, 2*fingerprintTimeout+fingerprintBackoff)
 	require.Less(t, fingerprintBudget, fingerprintInterval)
+}
+
+func TestFingerprintChallengeDiagnostics(t *testing.T) {
+	questions := []lmfpd.Challenge{{ID: "one"}, {ID: "two"}, {ID: "three"}}
+	policy := intelligenceRetryPolicy{attempts: 2, timeout: time.Second, budget: 3 * time.Second}
+	calls := [3]int{}
+	replies, issue := collectFingerprint(context.Background(), questions, policy, func(ctx context.Context, q lmfpd.Challenge) (string, IntelligencePoint, time.Duration) {
+		switch q.ID {
+		case "one":
+			calls[0]++
+			return "", IntelligencePoint{Status: "red", Detail: "invalid_response"}, 0
+		case "two":
+			calls[1]++
+			return "", IntelligencePoint{Status: "red", Detail: "http_403"}, 0
+		default:
+			calls[2]++
+			if calls[2] == 1 {
+				return "", IntelligencePoint{Status: "red", Detail: "insufficient_samples"}, 0
+			}
+			return "private test reply", IntelligencePoint{Status: "green"}, 0
+		}
+	})
+	require.Equal(t, [3]int{2, 1, 2}, calls)
+	require.Len(t, replies, 1)
+	require.Equal(t, "red", issue.Status)
+	require.Equal(t, "invalid_response_after_retry_2:valid=1/3:issues=q1=invalid_response+invalid_response|q2=http_403|q3=insufficient_samples+ok", issue.Detail)
 }
 
 func TestFingerprintModelSelection(t *testing.T) {
@@ -85,7 +112,13 @@ func TestFingerprintRoundsFollowRecentTrafficGrid(t *testing.T) {
 func TestFingerprintMismatchConfirmation(t *testing.T) {
 	pass := IntelligencePoint{Status: "green", Detail: "match:sol"}
 	fail := IntelligencePoint{Status: "yellow", Detail: "mismatch:luna"}
+	retried := IntelligencePoint{Status: "yellow", Detail: "mismatch:luna:valid=3/3:issues=q1=timeout+ok"}
+	other := IntelligencePoint{Status: "yellow", Detail: "mismatch:astra"}
 	unavailable := IntelligencePoint{Status: "red", Detail: "http_503"}
+	abstain := IntelligencePoint{Status: "red", Detail: "not_model"}
+	unconfirmed := IntelligencePoint{Status: "red", Detail: "unconfirmed_mismatch"}
+	conflict := IntelligencePoint{Status: "red", Detail: "conflicting_predictions"}
+	expired := IntelligencePoint{Status: "red", Detail: "budget_exhausted"}
 	for _, tc := range []struct {
 		name     string
 		points   []IntelligencePoint
@@ -93,24 +126,29 @@ func TestFingerprintMismatchConfirmation(t *testing.T) {
 		duration time.Duration
 		want     IntelligencePoint
 	}{
-		{"first match", []IntelligencePoint{pass}, 1, time.Minute, pass},
-		{"first error", []IntelligencePoint{unavailable}, 1, time.Minute, unavailable},
-		{"second match", []IntelligencePoint{fail, pass}, 2, time.Minute, pass},
-		{"third match", []IntelligencePoint{fail, unavailable, pass}, 3, time.Minute, pass},
-		{"three misses", []IntelligencePoint{fail, fail, fail}, 3, time.Minute, fail},
-		{"no later ranking", []IntelligencePoint{fail, unavailable, unavailable}, 3, time.Minute, fail},
-		{"expired window", []IntelligencePoint{fail}, 1, -time.Second, fail},
+		{"first match", []IntelligencePoint{pass}, 1, fingerprintBudget, pass},
+		{"first error", []IntelligencePoint{unavailable}, 1, fingerprintBudget, unavailable},
+		{"abstention recovery", []IntelligencePoint{abstain, pass}, 2, fingerprintBudget, pass},
+		{"abstention retry capped", []IntelligencePoint{abstain, abstain}, 2, fingerprintBudget, abstain},
+		{"mismatch after abstention", []IntelligencePoint{abstain, fail, fail}, 3, fingerprintBudget, fail},
+		{"confirmed recovery", []IntelligencePoint{fail, pass, pass}, 3, fingerprintBudget, pass},
+		{"consistent mismatch", []IntelligencePoint{fail, retried}, 2, fingerprintBudget, retried},
+		{"confirmed after abstention", []IntelligencePoint{fail, abstain, fail}, 3, fingerprintBudget, fail},
+		{"inconsistent mismatch", []IntelligencePoint{fail, other, abstain}, 3, fingerprintBudget, conflict},
+		{"split ranking", []IntelligencePoint{fail, pass, unavailable}, 3, fingerprintBudget, conflict},
+		{"no later ranking", []IntelligencePoint{fail, abstain, abstain}, 3, fingerprintBudget, unconfirmed},
+		{"no extra transport retries", []IntelligencePoint{fail, unavailable}, 2, fingerprintBudget, unconfirmed},
+		{"no time for confirmation", []IntelligencePoint{fail}, 1, time.Minute, unconfirmed},
+		{"expired window", nil, 0, -time.Second, expired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := 0
 			deadline := time.Now().Add(tc.duration)
 			got := scoreFingerprintRounds(context.Background(), deadline, func(ctx context.Context) IntelligencePoint {
 				require.Less(t, n, len(tc.points))
-				if n > 0 {
-					d, ok := ctx.Deadline()
-					require.True(t, ok)
-					require.Equal(t, deadline, d)
-				}
+				d, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, deadline, d)
 				p := tc.points[n]
 				n++
 				return p
@@ -118,7 +156,7 @@ func TestFingerprintMismatchConfirmation(t *testing.T) {
 			require.Equal(t, tc.calls, n)
 			require.Equal(t, tc.want.Status, got.Status)
 			details := tc.want.Detail
-			if tc.points[0].Status == "yellow" {
+			if n > 1 || (n == 1 && tc.points[0].Detail != details) {
 				var rounds []string
 				for _, p := range tc.points[:n] {
 					rounds = append(rounds, p.Detail)

@@ -94,22 +94,20 @@ func (s *ChannelMonitorIntelligence) tickAccounts() {
 			continue
 		}
 
-		if !both[id] {
-			eligible := false
-			for _, g := range channels {
-				if gateway.eligibleIntelligenceMember(privacy[g], a, g, models[0]) {
-					eligible = true
-					break
-				}
-			}
-			if !eligible {
+		var supported []string
+		for _, model := range models {
+			if !a.IsModelSupported(model) {
 				continue
 			}
-		}
-		var supported []string
-		for _, m := range models {
-			if a.IsModelSupported(m) {
-				supported = append(supported, m)
+			if both[id] {
+				supported = append(supported, model)
+				continue
+			}
+			for _, g := range channels {
+				if gateway.eligibleIntelligenceMember(privacy[g], a, g, model) {
+					supported = append(supported, model)
+					break
+				}
 			}
 		}
 		if len(supported) == 0 {

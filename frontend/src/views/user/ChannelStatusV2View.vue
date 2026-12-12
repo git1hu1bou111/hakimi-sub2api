@@ -272,7 +272,7 @@
       <section v-if="intelligenceRows.length" class="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
         <div v-for="row in intelligenceRows" :key="row.group_id" class="card p-5">
           <h2 class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ row.group_name }}</h2>
-          <IntelligenceUptime :uptime="row.intelligence" :coverage="matrix?.coverage" />
+          <IntelligenceUptime v-for="view in fingerprintModels(row)" :key="view?.model ?? 'pending'" :uptime="view" :coverage="matrix?.coverage" />
         </div>
       </section>
 
@@ -478,6 +478,7 @@ import MonitorRankBadge from '@/features/channel-monitor-v2/MonitorRankBadge.vue
 import MonitorTrendChart from '@/features/channel-monitor-v2/MonitorTrendChart.vue'
 import RelayPulseMatrix from '@/features/channel-monitor-v2/RelayPulseMatrix.vue'
 import IntelligenceUptime from '@/components/user/monitor/IntelligenceUptime.vue'
+import { fingerprintModels } from '@/components/user/monitor/fingerprintDisplay'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'

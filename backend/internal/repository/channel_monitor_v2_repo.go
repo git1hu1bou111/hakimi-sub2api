@@ -749,6 +749,9 @@ func (r *channelMonitorV2Repository) loadChannelMonitorV2GroupInfo(ctx context.C
 	return out, rows.Err()
 }
 
+// A recompute transaction replaces all versions for each minute before writing
+// the current version. A rollup spanning deployment can contain disjoint v1 and
+// v2 minutes. Keep both, including ignored errors, until old facts expire.
 func (r *channelMonitorV2Repository) GetErrors(ctx context.Context, filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config, includeAdmin bool) (*service.ChannelMonitorV2List[service.ChannelMonitorV2ErrorRow], error) {
 	coverage, err := r.loadCoverage(ctx, filter)
 	if err != nil {
@@ -756,7 +759,7 @@ func (r *channelMonitorV2Repository) GetErrors(ctx context.Context, filter servi
 	}
 	filter = channelMonitorV2CommonCoverageFilter(filter, *coverage)
 	where, args, _ := channelMonitorV2WhereWithRollup(filter, cfg, "e")
-	rows, err := r.db.QueryContext(ctx, `SELECT e.platform,e.model,e.error_category,SUM(e.error_requests) FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e `+where+` AND e.taxonomy_version = `+fmt.Sprint(service.ChannelMonitorV2TaxonomyVersion)+` GROUP BY e.platform,e.model,e.error_category`, args...)
+	rows, err := r.db.QueryContext(ctx, `SELECT e.platform,e.model,e.error_category,SUM(e.error_requests) FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e `+where+` AND e.taxonomy_version BETWEEN 1 AND `+fmt.Sprint(service.ChannelMonitorV2TaxonomyVersion)+` GROUP BY e.platform,e.model,e.error_category`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -812,17 +815,16 @@ func (r *channelMonitorV2Repository) GetErrors(ctx context.Context, filter servi
 	return &service.ChannelMonitorV2List[service.ChannelMonitorV2ErrorRow]{Coverage: *coverage, Items: items}, rows.Err()
 }
 
-func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config) (map[string][]service.ChannelMonitorV2ErrorDetail, error) {
+func channelMonitorV2ErrorDetailQuery(filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config) (string, []any) {
 	conditions := []string{
 		"current_error.created_at >= $1",
 		"current_error.created_at < $2",
-		"NOT current_error.is_count_tokens",
-		"(COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')",
+		channelMonitorV2ErrorEligibleSQL,
 		`(NULLIF(current_error.request_id, '') IS NULL OR NOT EXISTS (
 				SELECT 1 FROM ops_error_logs newer
 				WHERE newer.request_id = current_error.request_id
-				  AND NOT newer.is_count_tokens
-				  AND (COALESCE(newer.status_code, 0) >= 400 OR newer.error_type = 'cyber_policy')
+				  AND newer.created_at >= $1 AND newer.created_at < $2
+				  AND ` + strings.ReplaceAll(channelMonitorV2ErrorEligibleSQL, "current_error.", "newer.") + `
 				  AND (newer.created_at, newer.id) > (current_error.created_at, current_error.id)
 		))`,
 	}
@@ -833,7 +835,7 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 	}
 	if len(platforms) > 0 {
 		args = append(args, pq.Array(platforms))
-		conditions = append(conditions, fmt.Sprintf("lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) = ANY($%d)", len(args)))
+		conditions = append(conditions, fmt.Sprintf(channelMonitorV2ErrorPlatformSQL+" = ANY($%d)", len(args)))
 	} else {
 		conditions = append(conditions, "FALSE")
 	}
@@ -844,22 +846,31 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 		args = append(args, pq.Array(groups))
 		conditions = append(conditions, fmt.Sprintf("COALESCE(current_error.group_id, 0) = ANY($%d)", len(args)))
 	}
-	query := `SELECT
-			lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) AS platform,
-			COALESCE(current_error.group_id, 0) AS group_id,
-			COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
-			COALESCE(current_error.error_type, '') AS error_type,
-			COALESCE(current_error.error_owner, '') AS error_owner,
-			COALESCE(current_error.error_source, '') AS error_source,
-			COALESCE(current_error.status_code, 0) AS status_code,
-			COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
-			LEFT(COALESCE(NULLIF(current_error.upstream_error_message, ''), NULLIF(current_error.error_message, ''), NULLIF(current_error.upstream_error_detail, ''), NULLIF(current_error.error_body, ''), current_error.error_type, ''), 600) AS message,
-			COUNT(*) AS count
-		FROM ops_error_logs current_error
-		WHERE ` + strings.Join(conditions, " AND ") + `
-		GROUP BY 1,2,3,4,5,6,7,8,9
+	// Minute facts are rewritten atomically for all groups. Check a single
+	// indexed row for a legacy minute only when the new 403 rule matches.
+	// After minute retention, fall back to the current taxonomy for samples.
+	query := `SELECT platform, model, error_type, status_code, upstream_status_code,
+		        message, ` + channelMonitorV2ErrorCategorySQL + ` AS category, COUNT(*) AS count
+		FROM (
+			SELECT ` + channelMonitorV2ErrorPlatformSQL + ` AS platform,
+				COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
+				COALESCE((SELECT f.taxonomy_version FROM channel_monitor_v2_error_metrics_1m f
+					WHERE f.bucket_start = date_trunc('minute', current_error.created_at) LIMIT 1), ` + fmt.Sprint(service.ChannelMonitorV2TaxonomyVersion) + `) AS taxonomy_version,
+				` + channelMonitorV2ErrorInputsSQL + `,
+				LEFT(COALESCE(NULLIF(current_error.upstream_error_message, ''), NULLIF(current_error.error_message, ''), NULLIF(current_error.upstream_error_detail, ''), NULLIF(current_error.error_body, ''), current_error.error_type, ''), 600) AS message
+			FROM ops_error_logs current_error
+			LEFT JOIN groups g ON g.id = current_error.group_id
+			LEFT JOIN accounts a ON a.id = current_error.account_id
+			WHERE ` + strings.Join(conditions, " AND ") + `
+		) AS samples
+		GROUP BY 1,2,3,4,5,6,7
 		ORDER BY count DESC
 		LIMIT 400`
+	return query, args
+}
+
+func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config) (map[string][]service.ChannelMonitorV2ErrorDetail, error) {
+	query, args := channelMonitorV2ErrorDetailQuery(filter, cfg)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -867,24 +878,15 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 	defer func() { _ = rows.Close() }()
 	out := map[string][]service.ChannelMonitorV2ErrorDetail{}
 	for rows.Next() {
-		var platform, model, errorType, owner, source, message string
-		var groupID int64
+		var platform, model, errorType, message, category string
 		var statusCode, upstreamStatusCode int
 		var count int64
-		if err := rows.Scan(&platform, &groupID, &model, &errorType, &owner, &source, &statusCode, &upstreamStatusCode, &message, &count); err != nil {
+		if err := rows.Scan(&platform, &model, &errorType, &statusCode, &upstreamStatusCode, &message, &category, &count); err != nil {
 			return nil, err
 		}
 		if !channelMonitorV2ModelSelected(filter, cfg, platform, model) {
 			continue
 		}
-		category := service.ClassifyChannelMonitorV2Error(service.ChannelMonitorV2ErrorInput{
-			ErrorType:          errorType,
-			ErrorOwner:         owner,
-			ErrorSource:        source,
-			StatusCode:         statusCode,
-			UpstreamStatusCode: upstreamStatusCode,
-			Message:            message,
-		})
 		if len(out[category]) >= 5 {
 			continue
 		}
@@ -1577,7 +1579,7 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCounts(
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY %s`,
 		bucketExpr, where, catIdx, taxIdx, groupBy,
 	)
@@ -1620,7 +1622,7 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByPlatformModel(
 	query := fmt.Sprintf(
 		`SELECT e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY e.platform, e.model`,
 		where, catIdx, taxIdx,
 	)
@@ -1673,7 +1675,7 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByMatrixKey(
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.group_id, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY %s`,
 		bucketExpr, where, catIdx, taxIdx, groupSQL,
 	)

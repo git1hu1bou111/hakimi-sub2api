@@ -41,6 +41,8 @@ export interface MonitorMetric {
   rpm: number
   tpm: number
   error_rate: number
+  /** Raw sample success rate, before exclusions from the health score. */
+  success_rate?: number
   cache_rate: number
   cache_rate_warm: number
   cache_rate_numerator: number
@@ -176,16 +178,29 @@ export interface MonitorMatrixRow {
   health: MonitorHealth
   buckets: MonitorMatrixBucket[]
   intelligence?: IntelligenceUptime
+  intelligence_models?: IntelligenceUptime[]
 }
 
 export type IntelligenceStatus = 'green' | 'yellow' | 'red' | 'unknown' | 'stale'
-export interface IntelligencePoint {
+export interface FingerprintCounts {
+  detail?: string
+  expected?: number
+  passed?: number
+  failed?: number
+  unavailable?: number
+}
+export interface IntelligencePoint extends FingerprintCounts {
+  window_start?: string
   checked_at: string
   status: IntelligenceStatus
   latency_ms: number
-  detail?: string
 }
-export interface IntelligenceUptime {
+export interface IntelligenceAnswerBucket extends FingerprintCounts {
+  bucket_start: string
+  passed: number
+  failed: number
+}
+export interface IntelligenceUptime extends FingerprintCounts {
   source?: 'account'
   model: string
   reasoning_effort: string
@@ -194,8 +209,8 @@ export interface IntelligenceUptime {
   status: IntelligenceStatus
   checked_at?: string
   points: IntelligencePoint[]
-  /** Answer counts on the requested matrix grid; an empty list means no graded answers. */
-  answer_buckets?: Array<{ bucket_start: string; passed: number; failed: number }>
+  /** Absent if history is unavailable. An empty array is confirmed empty history. */
+  answer_buckets?: IntelligenceAnswerBucket[]
   window_start?: string
   bucket_seconds?: number
   window_points?: number

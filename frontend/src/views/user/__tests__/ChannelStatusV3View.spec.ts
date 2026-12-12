@@ -181,7 +181,7 @@ describe('Channel status platform sections', () => {
     expect(last().attributes('aria-label')).toContain(interval('02:55', '02:51', '02:54') + ' · 可用率 0.00%')
     expect(last().get('.v3-soft-glass-bar').classes()).toContain('bg-gray-950')
     expect(empty.findAll('.v3-bar-hitbox')[17].attributes('aria-label')).toBe(`${label('02:55')} · 自 ${clock('02:51')} 起，截至 ${clock('02:54')} 暂无请求`)
-    expect(empty.get('.grid.grid-cols-2').text()).toBe('缓存率—可用率—平均首字—平均 TPS—')
+    expect(empty.get('.grid.grid-cols-2').text()).toBe('缓存率—可用率—平均首字—TPS 中位数—')
     expect(sparse.get('.grid.grid-cols-2').text()).toContain('可用率0.00%')
     expect(sparse.text()).toContain(`最近统计点 ${label('02:55')}`)
     await last().trigger('focus')
@@ -202,6 +202,25 @@ describe('Channel status platform sections', () => {
     expect(last().attributes('aria-label')).toContain(interval('03:00', '02:56', '02:59') + ' · 可用率 100.0%')
   })
 
+  it('keeps scored availability distinct from raw sample success and fingerprint status', async () => {
+    const channel = row('openai', 159)
+    channel.buckets = [{
+      bucket_start: stamp('02:51'),
+      metrics: { ...channel.metrics, error_rate: 2 / 138, success_rate: 100 / 138 },
+      health: channel.health,
+    }]
+    channel.intelligence = {
+      model: 'gpt-6.2-sol', interval_seconds: 300, timeout_seconds: 90, reasoning_effort: '',
+      status: 'red', detail: 'unconfirmed', checked_at: new Date().toISOString(), points: [],
+    }
+    vi.mocked(api.getMatrix).mockResolvedValue(response([channel]))
+    const view = render(false)
+    await flushPromises()
+    expect(view.get('.grid.grid-cols-2').text()).toContain('可用率98.6%')
+    expect(view.text()).toContain('样本成功率 72.5%')
+    expect(view.get('article [role="status"]').text()).toContain('intelligence.unconfirmed')
+  })
+
   it('uses streaming speed from the displayed group point and never fills gaps with another measurement', async () => {
     const channel = row('anthropic', 7)
     const previous = { ...channel.metrics, streaming_avg_ttft_ms: 9000, streaming_output_tps_p50: 99 }
@@ -214,17 +233,17 @@ describe('Channel status platform sections', () => {
     const view = render(false)
     await flushPromises()
     const metrics = () => view.get('.grid.grid-cols-2')
-    expect(metrics().text()).toContain('平均首字2.65s平均 TPS18.5 tok/s')
+    expect(metrics().text()).toContain('平均首字2.65sTPS 中位数18.5 tok/s')
     expect(metrics().findAll('[title]').map(el => el.attributes('title'))).toEqual([
       messages.channelMonitorV3.avgTtftHint, messages.channelMonitorV3.typicalTpsHint,
     ])
-    expect(view.findAll('.v3-bar-hitbox').at(-1)?.attributes('aria-label')).toContain('平均首字 2.65s · 平均 TPS 18.5 tok/s')
+    expect(view.findAll('.v3-bar-hitbox').at(-1)?.attributes('aria-label')).toContain('平均首字 2.65s · TPS 中位数 18.5 tok/s')
 
     channel.buckets[0].metrics = { ...channel.metrics, streaming_avg_ttft_ms: 0, streaming_output_tps_p50: null }
     vi.mocked(api.getMatrix).mockResolvedValue(response([channel]))
     await view.get('button[title="common.refresh"]').trigger('click')
     await flushPromises()
-    expect(metrics().text()).toContain('平均首字0.00s平均 TPS—')
+    expect(metrics().text()).toContain('平均首字0.00sTPS 中位数—')
   })
 
   it.each([
@@ -255,9 +274,9 @@ describe('Channel status platform sections', () => {
     expect(api.getMatrix).toHaveBeenLastCalledWith(expect.objectContaining({ range: '90m' }), 'platform_group', false, expect.any(AbortSignal), true)
     expect(slots[1].attributes('aria-label')).toContain('可用率')
     expect(slots[1].attributes('aria-label')).toContain('首字 P50')
-    expect(slots[1].attributes('aria-label')).not.toContain('平均 TPS')
+    expect(slots[1].attributes('aria-label')).not.toContain('TPS 中位数')
     expect(slots[length - 1].attributes('aria-label')).toContain('无数据')
-    expect(view.get('.grid.grid-cols-2').text()).toContain('平均首字—平均 TPS—')
+    expect(view.get('.grid.grid-cols-2').text()).toContain('平均首字—TPS 中位数—')
 
     const recentBucket = (start: string, ttft: number) => ({
       bucket_start: stamp(start), health: channel.health,
@@ -269,7 +288,7 @@ describe('Channel status platform sections', () => {
       { ...row('gemini', 7), buckets: [recentBucket('02:51', 7000)] },
     ]))
     await flushPromises()
-    expect(view.get('.grid.grid-cols-2').text()).toContain('可用率100.0%平均首字2.65s平均 TPS11.0 tok/s')
+    expect(view.get('.grid.grid-cols-2').text()).toContain('可用率100.0%平均首字2.65sTPS 中位数11.0 tok/s')
     expect(view.text()).toContain(`流式速度 · 最近统计点 ${label('02:50')}（5 分钟）`)
     expect(view.findAll('.v3-bar-hitbox')).toHaveLength(length)
   })
@@ -294,7 +313,7 @@ describe('Channel status platform sections', () => {
     }] }]))
     await flushPromises()
     expect(view.findAll('.v3-bar-hitbox')).toHaveLength(14)
-    expect(view.get('.grid.grid-cols-2').text()).toBe('缓存率80.0%可用率100.0%平均首字—平均 TPS—')
+    expect(view.get('.grid.grid-cols-2').text()).toBe('缓存率80.0%可用率100.0%平均首字—TPS 中位数—')
     expect(view.text()).toContain('暂无近期 5 分钟统计点')
   })
 

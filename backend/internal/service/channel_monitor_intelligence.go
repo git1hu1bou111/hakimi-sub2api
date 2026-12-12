@@ -45,7 +45,11 @@ const (
 var IntelligenceModels = []string{IntelligenceModel, "gpt-6.2-astra"}
 
 type IntelligencePoint struct {
-	WindowStart time.Time `json:"-"` // Scheduled fingerprint round; CheckedAt records actual completion.
+	Expected    int       `json:"expected,omitempty"`
+	Passed      int       `json:"passed,omitempty"`
+	Failed      int       `json:"failed,omitempty"`
+	Unavailable int       `json:"unavailable,omitempty"`
+	WindowStart time.Time `json:"window_start,omitzero"` // Scheduled fingerprint round; CheckedAt records actual completion.
 	CheckedAt   time.Time `json:"checked_at"`
 	Status      string    `json:"status"`
 	LatencyMs   int       `json:"latency_ms"`
@@ -53,12 +57,20 @@ type IntelligencePoint struct {
 }
 
 type IntelligenceAnswerBucket struct {
+	Expected    int       `json:"expected,omitempty"`
+	Unavailable int       `json:"unavailable,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
 	BucketStart time.Time `json:"bucket_start"`
 	Passed      int       `json:"passed"`
 	Failed      int       `json:"failed"`
 }
 
 type IntelligenceUptime struct {
+	Expected           int                 `json:"expected,omitempty"`
+	Passed             int                 `json:"passed"`
+	Failed             int                 `json:"failed"`
+	Unavailable        int                 `json:"unavailable"`
+	Detail             string              `json:"detail,omitempty"`
 	Source             string              `json:"source,omitempty"`
 	Model              string              `json:"model"`
 	ReasoningEffort    string              `json:"reasoning_effort"`
@@ -214,7 +226,22 @@ func (s *ChannelMonitorIntelligence) tick() {
 		return
 	}
 	now := time.Now().UTC()
-	s.dispatchGroups(groups, now, func(g IntelligenceGroup, t time.Time) { s.aggregateGroup(g, t, models[0]) })
+	// Snapshot all configured groups in the same launch minute, even when
+	// there are more groups than workers. Jobs share the existing concurrency cap.
+	lanes := min(len(groups), intelligenceConcurrency)
+	if lanes > 0 {
+		s.dispatchGroups(groups[:lanes], now, func(g IntelligenceGroup, t time.Time) {
+			for i, first := range groups[:lanes] {
+				if first.ID != g.ID {
+					continue
+				}
+				for j := i; j < len(groups) && s.ctx.Err() == nil; j += lanes {
+					s.aggregateGroup(groups[j], t, models)
+				}
+				return
+			}
+		})
+	}
 	if now.Minute() == 0 {
 		if err := s.repo.Prune(ctx, now.Add(-30*24*time.Hour)); err != nil && ctx.Err() == nil {
 			slog.Warn("intelligence monitor: history cleanup failed")
@@ -401,7 +428,7 @@ func intelligenceRetryable(point IntelligencePoint) bool {
 		return false
 	}
 	switch point.Detail {
-	case "network_error", "timeout", "timeout_or_read_error", "invalid_response", "response_error", "stream_incomplete", "empty_response":
+	case "insufficient_samples", "network_error", "timeout", "timeout_or_read_error", "invalid_response", "response_error", "stream_incomplete", "empty_response":
 		return true
 	}
 	code, err := strconv.Atoi(strings.TrimPrefix(point.Detail, "http_"))
@@ -613,7 +640,7 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	if len(ids) == 0 {
 		return out, nil
 	}
-	// Both account fingerprints are visible here. Channels consume Sol alone.
+	// Visibility follows any configured model, including accounts that only support the second one.
 	groups, models, err := s.monitoredGroups(ctx)
 	if err != nil {
 		return nil, err
@@ -629,8 +656,8 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
         WHERE a.id=ANY($1) AND a.deleted_at IS NULL AND a.platform='openai' AND a.status='active'
         GROUP BY a.id HAVING bool_or(g.account_intelligence_enabled) OR EXISTS (
             SELECT 1 FROM channel_monitor_account_fingerprints h WHERE h.account_id=a.id
-            AND h.model=$3 AND h.checked_at>=GREATEST($4,min(ag.created_at)))
-        ORDER BY a.id`, pq.Array(ids), pq.Array(channels), models[0], start)
+            AND h.model=ANY($3) AND h.started_at>=$4)
+        ORDER BY a.id`, pq.Array(ids), pq.Array(channels), pq.Array(models), start)
 	if err != nil {
 		return nil, err
 	}
@@ -663,10 +690,10 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	if len(accountIDs) == 0 {
 		return out, nil
 	}
-	history, err := s.db.QueryContext(ctx, `SELECT account_id, model, checked_at, status, latency_ms
+	history, err := s.db.QueryContext(ctx, `SELECT account_id, model, checked_at, status, latency_ms, started_at, detail
 		FROM channel_monitor_account_fingerprints
-		WHERE account_id=ANY($1) AND checked_at>=$2 AND checked_at<$3
-		ORDER BY account_id, model, checked_at`, pq.Array(accountIDs), start, end)
+		WHERE account_id=ANY($1) AND started_at>=$2 AND started_at<$3
+		ORDER BY account_id, model, started_at`, pq.Array(accountIDs), start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -674,10 +701,10 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 	for history.Next() {
 		var accountID int64
 		var model string
-		var checked time.Time
-		var status string
+		var checked, started time.Time
+		var status, detail string
 		var latency int64
-		if err := history.Scan(&accountID, &model, &checked, &status, &latency); err != nil {
+		if err := history.Scan(&accountID, &model, &checked, &status, &latency, &started, &detail); err != nil {
 			return nil, err
 		}
 		idx, ok := index[[2]any{accountID, model}]
@@ -685,12 +712,13 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 			continue
 		}
 		view := &out[idx].Uptime
-		point := IntelligencePoint{CheckedAt: checked, Status: status, LatencyMs: int(latency)}
+		point := IntelligencePoint{WindowStart: started, CheckedAt: checked, Status: status, LatencyMs: int(latency), Detail: FingerprintReason(detail)}
 		view.CheckedAt = &point.CheckedAt
-		view.Status = point.Status
-		if point.Status == "green" || point.Status == "yellow" {
-			view.Points = append(view.Points, point)
+		view.Status, view.Detail = point.Status, point.Detail
+		if time.Since(checked) > 2*fingerprintInterval {
+			view.Status = "stale"
 		}
+		view.Points = append(view.Points, point)
 	}
 	return out, history.Err()
 }
@@ -718,7 +746,19 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 	if err != nil {
 		return err
 	}
-	model := selectedFingerprints(cfg)[0]
+	for i := range matrix.Items {
+		matrix.Items[i].IntelligenceModels = nil
+		matrix.Items[i].Intelligence = nil
+	}
+	for _, model := range selectedFingerprints(cfg) {
+		if err := s.attachFingerprintModel(ctx, matrix, filter, model, ids, start, end); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *ChannelMonitorIntelligence) attachFingerprintModel(ctx context.Context, matrix *ChannelMonitorV2Matrix, filter ChannelMonitorV2Filter, model string, ids []int64, start, end time.Time) error {
 	points, err := s.repo.History(ctx, model, ids, start, end, IntelligenceInterval)
 	if err != nil {
 		return err
@@ -769,11 +809,16 @@ func (s *ChannelMonitorIntelligence) Attach(ctx context.Context, matrix *Channel
 		if last := latest[*row.GroupID]; last != nil {
 			view.CheckedAt = &last.CheckedAt
 			view.Status = last.Status
+			view.Detail = FingerprintReason(last.Detail)
+			view.Passed, view.Failed, view.Unavailable, view.Expected = last.Passed, last.Failed, last.Unavailable, last.Expected
 			if time.Since(last.CheckedAt) > 2*fingerprintInterval {
 				view.Status = "stale"
 			}
 		}
-		row.Intelligence = view
+		if row.Intelligence == nil {
+			row.Intelligence = view
+		}
+		row.IntelligenceModels = append(row.IntelligenceModels, view)
 	}
 	return nil
 }

@@ -19,11 +19,11 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	now := time.Now().UTC().Truncate(time.Minute)
 	enabled := sqlmock.NewRows([]string{"id", "all"}).AddRow(int64(7), true).AddRow(int64(8), true)
 	mock.ExpectQuery(`SELECT a\.id,bool_or`).
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), IntelligenceModel, sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), `{"gpt-6.2-sol","gpt-6.2-astra"}`, sqlmock.AnyArg()).
 		WillReturnRows(enabled)
-	history := sqlmock.NewRows([]string{"account_id", "model", "checked_at", "status", "latency_ms"}).
-		AddRow(int64(8), IntelligenceModel, now.Add(-time.Minute), "yellow", int64(1200)).
-		AddRow(int64(8), IntelligenceModel, now, "red", int64(30000))
+	history := sqlmock.NewRows([]string{"account_id", "model", "checked_at", "status", "latency_ms", "started_at", "detail"}).
+		AddRow(int64(8), IntelligenceModel, now.Add(-time.Minute), "yellow", int64(1200), now.Add(-5*time.Minute), "mismatch:secret").
+		AddRow(int64(8), IntelligenceModel, now, "red", int64(30000), now.Add(-time.Minute), "capacity_busy:gate=private")
 	mock.ExpectQuery(`FROM channel_monitor_account_fingerprints`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(history)
@@ -44,7 +44,9 @@ func TestAccountIntelligenceHistoryOnlyReturnsEnabledActiveOpenAI(t *testing.T) 
 	require.Equal(t, int64(8), views[2].AccountID)
 	require.Equal(t, IntelligenceModel, views[2].Model)
 	require.Equal(t, "red", views[2].Uptime.Status)
-	require.Len(t, views[2].Uptime.Points, 1)
+	require.Len(t, views[2].Uptime.Points, 2)
+	require.Equal(t, "capacity_busy", views[2].Uptime.Points[1].Detail)
+	require.Equal(t, now.Add(-time.Minute), views[2].Uptime.Points[1].WindowStart)
 	require.Equal(t, "yellow", views[2].Uptime.Points[0].Status)
 	require.Equal(t, "gpt-6.2-astra", views[3].Model)
 	require.NoError(t, mock.ExpectationsWereMet())

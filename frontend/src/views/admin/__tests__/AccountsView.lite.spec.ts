@@ -7,6 +7,7 @@ import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 
 const {
   listAccounts,
+  getIntelligenceHistory,
   listWithEtag,
   getById,
   getBatchTodayStats,
@@ -21,6 +22,7 @@ const {
   showWarning
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
+  getIntelligenceHistory: vi.fn(),
   listWithEtag: vi.fn(),
   getById: vi.fn(),
   getBatchTodayStats: vi.fn(),
@@ -33,6 +35,12 @@ const {
   updateAccount: vi.fn(),
   showError: vi.fn(),
   showWarning: vi.fn()
+}))
+
+vi.mock('@/api/admin/accounts', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/admin/accounts')>(),
+  getIntelligenceHistory,
+  getLiveMetrics: async () => [],
 }))
 
 vi.mock('@/api/admin', () => ({
@@ -67,7 +75,7 @@ vi.mock('@/stores/auth', () => ({
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
-  return { ...actual, useI18n: () => ({ t: (key: string) => key }) }
+  return { ...actual, useI18n: () => ({ t: (key: string) => key, locale: { value: 'zh-CN' } }) }
 })
 
 const DataTableStub = defineComponent({
@@ -77,6 +85,7 @@ const DataTableStub = defineComponent({
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
         <slot name="cell-groups" :row="row" />
+        <slot name="cell-intelligence" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
       </div></template>
@@ -170,6 +179,7 @@ const fullAccount = {
 describe('admin AccountsView lite account list', () => {
   beforeEach(() => {
     localStorage.clear()
+    getIntelligenceHistory.mockReset().mockResolvedValue([])
     listAccounts.mockReset().mockResolvedValue({ items: [listRow], total: 1, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'compact-etag', data: null })
     getById.mockReset().mockResolvedValue(fullAccount)
@@ -186,6 +196,33 @@ describe('admin AccountsView lite account list', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('keeps the two model checks separate and the inconclusive result visible in the account table', async () => {
+    const checked_at = new Date().toISOString()
+    const checks = [
+      { model: 'gpt-6.2-sol', status: 'green', detail: '' },
+      { model: 'gpt-6.2-astra', status: 'red', detail: 'unconfirmed' },
+    ]
+    getIntelligenceHistory.mockResolvedValue(checks.map(({ model, status, detail }) => ({
+      account_id: 42, model, uptime: {
+        model, status, detail, checked_at, interval_seconds: 300,
+        points: [{ checked_at, status, detail, latency_ms: 500 }],
+      },
+    })))
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      expect(getIntelligenceHistory).toHaveBeenCalledWith([42])
+      const account = wrapper.get('[data-account-name="compact row"]')
+      expect(account.findAll('[role="status"]').map(el => el.text())).toEqual([
+        'channelMonitorV3.intelligence.green',
+        'channelMonitorV3.intelligence.unconfirmed',
+      ])
+      expect(account.findAll('[role="img"]')[1].classes()).toContain('bg-slate-400')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('loads proxies with account counts and passes them to create and edit modals', async () => {

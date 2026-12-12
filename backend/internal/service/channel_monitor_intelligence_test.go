@@ -128,6 +128,10 @@ func TestIntelligenceAttachOnlyAuthorizedOpenAI(t *testing.T) {
 	}}
 	require.NoError(t, svc.Attach(context.Background(), matrix, ChannelMonitorV2Filter{Bucket: 5 * time.Minute}))
 	require.Equal(t, []int64{7}, repo.ids)
+	require.Len(t, matrix.Items[0].IntelligenceModels, 2)
+	require.Same(t, matrix.Items[0].Intelligence, matrix.Items[0].IntelligenceModels[0])
+	require.Equal(t, "gpt-6.2-astra", matrix.Items[0].IntelligenceModels[1].Model)
+	require.Empty(t, matrix.Items[1].IntelligenceModels)
 	require.Nil(t, repo.answerIDs)
 	legacy, err := json.Marshal(matrix.Items[0].Intelligence)
 	require.NoError(t, err)

@@ -719,6 +719,23 @@ func (s *AccountRepoSuite) TestGroupBinding_And_BindGroups() {
 	groups, err = s.repo.GetGroups(s.ctx, account.ID)
 	s.Require().NoError(err, "GetGroups after bind")
 	s.Require().Len(groups, 2, "expected 2 groups after bind")
+	membership := func(groupID int64) (time.Time, int) {
+		item, err := s.client.AccountGroup.Query().Where(accountgroup.AccountIDEQ(account.ID), accountgroup.GroupIDEQ(groupID)).Only(s.ctx)
+		s.Require().NoError(err)
+		return item.CreatedAt, item.Priority
+	}
+	joined, _ := membership(g1.ID)
+	s.Require().NoError(s.repo.BindGroups(s.ctx, account.ID, []int64{g2.ID, g1.ID}))
+	again, position := membership(g1.ID)
+	s.Require().True(joined.Equal(again))
+	s.Require().Equal(2, position)
+	s.Require().NoError(s.repo.BindGroups(s.ctx, account.ID, []int64{g1.ID}))
+	ag, position := membership(g1.ID)
+	s.Require().True(joined.Equal(ag))
+	s.Require().Equal(1, position)
+	groups, err = s.repo.GetGroups(s.ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
 }
 
 func (s *AccountRepoSuite) TestBindGroups_EmptyList() {

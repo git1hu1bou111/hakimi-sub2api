@@ -410,6 +410,33 @@ func TestChannelMonitorV2ErrorAggregationResolvesCompositePlatform(t *testing.T)
 	require.NotContains(t, query, "nullif(trim(a.platform))")
 }
 
+func TestChannelMonitorV2ErrorDetailsShareEligibilityAndTaxonomy(t *testing.T) {
+	query, args := channelMonitorV2ErrorDetailQuery(service.ChannelMonitorV2Filter{}, service.ChannelMonitorV2Config{
+		Platforms: []service.ChannelMonitorV2PlatformConfig{{Platform: "openai", Enabled: true}},
+		GroupIDs:  []int64{159},
+	})
+	require.Len(t, args, 4)
+	for _, sql := range []string{query, channelMonitorV2ErrorAggregationSQL} {
+		require.Contains(t, sql, channelMonitorV2ErrorEligibleSQL)
+		require.Contains(t, sql, channelMonitorV2ErrorPlatformSQL)
+		require.Contains(t, sql, channelMonitorV2ErrorInputsSQL)
+		require.Contains(t, sql, channelMonitorV2ErrorCategorySQL)
+		require.Contains(t, sql, "taxonomy_version >= 2")
+	}
+	require.Contains(t, query, "newer.created_at >= $1 AND newer.created_at < $2")
+	require.Contains(t, query, strings.ReplaceAll(channelMonitorV2ErrorEligibleSQL, "current_error.", "newer."))
+	require.Contains(t, query, "f.bucket_start = date_trunc('minute', current_error.created_at)")
+	require.Contains(t, channelMonitorV2ErrorAggregationSQL, "$3::smallint AS taxonomy_version")
+}
+
+func TestChannelMonitorV2SessionRejectionDoesNotMaskOtherFailures(t *testing.T) {
+	metric := service.ChannelMonitorV2Metric{RequestCount: 138, SuccessRequests: 100, ErrorRequests: 38}
+	applyIgnoredErrors(&metric, 35+1) // Session refusals plus one invalid request.
+	require.Equal(t, int64(38), metric.ErrorRequests)
+	require.InDelta(t, 2.0/138, metric.ErrorRate, 1e-9)
+	require.InDelta(t, 100.0/138, metric.SuccessRate, 1e-9)
+}
+
 func TestChannelMonitorV2UsageSuccessExcludesCyberBillingRows(t *testing.T) {
 	for _, query := range []string{channelMonitorV2UsageMetricsSQL, channelMonitorV2UserMetricsSQL} {
 		require.Contains(t, query, "COALESCE(ul.request_type, 0) NOT IN (4, 6)")
@@ -493,6 +520,10 @@ func TestSameFixedRollupBucket(t *testing.T) {
 func TestChannelMonitorV2SQLTaxonomyContainsGoNeedles(t *testing.T) {
 	sql := channelMonitorV2ErrorAggregationSQL
 	needles := []string{
+		"该会话已被网络安全策略屏蔽",
+		"this session is blocked by cyber-security policy",
+		"session_blocked_by_cyber_policy",
+		"cyber_policy_session_blocked",
 		"blocked keyword",
 		"invalid_api_key",
 		"max_tokens",

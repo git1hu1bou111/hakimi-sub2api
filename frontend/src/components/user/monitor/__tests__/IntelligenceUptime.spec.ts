@@ -76,26 +76,43 @@ describe('Intelligence uptime', () => {
     expect(bars[20].classes()).toContain('bg-emerald-500')
   })
 
-  it('keeps old account behavior, omitting gaps and technical errors in compact mode', () => {
+  it('keeps technical errors visible in compact account rows, using their actual launch slots', () => {
     const wrapper = mount(IntelligenceUptime, { props: { compact: true,
-      uptime: { ...history([sample(59, 'red', 'timeout'), sample(12, 'yellow'), sample(1, 'green')]), status: 'red' },
+      uptime: { ...history([{ ...sample(59, 'red', 'timeout_after_retry_2'), window_start: sample(58, 'red').checked_at },
+        sample(12, 'yellow'), sample(1, 'green')]), status: 'red' },
     } })
     const bars = wrapper.findAll('[role="img"]')
-    expect(bars).toHaveLength(2)
+    expect(bars).toHaveLength(3)
     expect(bars[0].classes()).toContain('bg-emerald-500')
     expect(bars[1].classes()).toContain('bg-amber-400')
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+    expect(bars[2].classes()).toContain('bg-slate-400')
+    expect(bars[2].attributes('title')).toContain('intelligence.timeout')
+    expect(bars[2].attributes('title')).toContain(':58')
+    expect(wrapper.get('[role="status"]').text()).toContain('intelligence.timeout')
+    expect(wrapper.findAll('[tabindex="0"]')).toHaveLength(1)
   })
 
   it('takes the most recent recorded outcome and expires old judgments', async () => {
     const wrapper = mount(IntelligenceUptime, { props: { uptime: history([sample(35, 'green')]) } })
-    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+    expect(wrapper.get('[role="status"]').text()).toContain('stale')
     await wrapper.setProps({ uptime: { ...history([sample(57, 'green'), sample(59, 'red', 'timeout')]), status: 'red' } })
     expect(wrapper.get('[role="status"]').text()).toContain('timeout')
     expect(wrapper.get('[role="status"] i').classes()).toContain('bg-slate-400')
     await wrapper.setProps({ uptime: history([]) })
     expect(wrapper.findAll('[role="img"]')).toHaveLength(60)
     expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+  })
+
+  it('does not display a previous successful check for omitted or inconclusive account data', async () => {
+    const uptime = { ...history([sample(59, 'green')]), status: 'red' as const }
+    const wrapper = mount(IntelligenceUptime, { props: { compact: true, uptime } })
+    expect(wrapper.get('[role="status"]').text()).toContain('unavailable')
+    await wrapper.setProps({ uptime: { ...history(), checked_at: undefined } })
+    expect(wrapper.get('[role="status"]').text()).toContain('unknown')
+    expect(wrapper.findAll('[role="img"]')).toHaveLength(0)
+    await wrapper.setProps({ uptime: { ...uptime, checked_at: sample(59, 'red').checked_at,
+      expected: 2, passed: 0, failed: 0, unavailable: 2, detail: 'partial' } })
+    expect(wrapper.get('[role="status"]').text()).toContain('unavailable')
   })
 
   it('moves an observation to its correct minute after refresh and drops expired ones', async () => {
@@ -107,6 +124,19 @@ describe('Intelligence uptime', () => {
     expect(bars.every(bar => !bar.classes().includes('bg-emerald-500'))).toBe(true)
     expect(bars[57].classes()).toContain('bg-amber-400')
     expect(bars[59].attributes('title')).toContain('intelligence.noRecord')
+  })
+
+  it('renders both models once and falls back to the legacy primary when needed', async () => {
+    const primary = history([sample(59, 'green')])
+    const secondary = { ...history([sample(59, 'red', 'capacity_busy')]), model: 'gpt-6.2-sol' }
+    const row = { platform: 'openai', buckets: [], intelligence: primary, intelligence_models: [primary, secondary] } as unknown as MonitorMatrixRow
+    const wrapper = mount(ChannelMonitorV3Card, { props: { row, countdownSeconds: 60, timelineWindow: passiveTimelineWindow('90m', undefined, Date.now()) },
+      global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } } })
+    expect(wrapper.findAllComponents(ChannelMonitorV3Intelligence).map(c => c.props('uptime').model)).toEqual([primary.model, secondary.model])
+    expect(wrapper.findAll('[role="status"]').map(c => c.text())).toEqual(['channelMonitorV3.intelligence.correct', 'channelMonitorV3.intelligence.busy'])
+    await wrapper.setProps({ row: { ...row, intelligence_models: undefined } })
+    expect(wrapper.findAllComponents(ChannelMonitorV3Intelligence)).toHaveLength(1)
+    expect(wrapper.text()).not.toContain(secondary.model)
   })
 
   it.each(['openai', 'anthropic', 'grok', 'gemini'])('only adds the aligned answer timeline to OpenAI cards (%s)', platform => {
