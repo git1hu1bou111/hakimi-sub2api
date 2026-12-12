@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
@@ -286,6 +287,32 @@ func (s *UserIntelligenceTestService) Start(ctx context.Context, userID, keyID i
 	return run, nil
 }
 
+// A slow 6.3 stream can use most of the five-minute run on its own.
+// Issue only the current round, limited by the owner's available slots.
+// Every request still goes through the authenticated gateway and its limits.
+// Preserve challenge order even if the responses arrive out of order.
+func (s *UserIntelligenceTestService) fingerprintBatch(ctx context.Context, k *APIKey, ip, model string, pending []lmfpd.Challenge) []userTestAttempt {
+	width := min(len(pending), fingerprint.RequiredSamples, max(1, k.User.Concurrency-k.CurrentConcurrency))
+	batch := make([]userTestAttempt, width)
+	var wg sync.WaitGroup
+	for i := range batch {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if recover() != nil {
+					batch[i] = userTestAttempt{Error: "测试请求异常终止", terminal: true}
+				}
+			}()
+			started := time.Now()
+			batch[i] = s.infer(ctx, k, ip, model, pending[i].Prompt)
+			batch[i].ElapsedMS = time.Since(started).Milliseconds()
+		}()
+	}
+	wg.Wait()
+	return batch
+}
+
 func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, keyID, groupID int64, clientIP string, generate func(int) ([]lmfpd.Challenge, error)) {
 	ctx, cancel := context.WithDeadline(context.Background(), run.DeadlineAt)
 	defer cancel()
@@ -328,7 +355,7 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 		}
 		run.Result.Rounds = n
 		samples := make([]lmfpd.Output, 0, len(questions))
-		for i, q := range questions {
+		for offset := 0; offset < len(questions); {
 			if ctx.Err() != nil {
 				return
 			}
@@ -337,33 +364,43 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 				run.Result.Error = "密钥状态、分组或模型权限发生变化，已停止测试"
 				return
 			}
-			started := time.Now()
-			a := s.infer(ctx, k, clientIP, run.Model, q.Prompt)
-			a.ElapsedMS = time.Since(started).Milliseconds()
-			a.Question = fmt.Sprintf("r%d-q%d", n, i+1)
-			run.Result.InputTokens += a.InputTokens
-			run.Result.OutputTokens += a.OutputTokens
-			run.Result.CacheReadTokens += a.CacheReadTokens
-			run.Result.CacheCreationTokens += a.CacheCreationTokens
-			if a.Error == "" {
-				output := lmfpd.Output{Text: a.Answer, ExpectedCount: q.ExpectedCount}
-				if bank.Accepts(output) {
-					samples = append(samples, output)
-				} else {
-					a.Error = "有效答案不足，无法比对指纹"
+			batch := s.fingerprintBatch(ctx, k, clientIP, run.Model, questions[offset:])
+			failed := false
+			for j, a := range batch {
+				i := offset + j
+				q := questions[i]
+				a.Question = fmt.Sprintf("r%d-q%d", n, i+1)
+				run.Result.InputTokens += a.InputTokens
+				run.Result.OutputTokens += a.OutputTokens
+				run.Result.CacheReadTokens += a.CacheReadTokens
+				run.Result.CacheCreationTokens += a.CacheCreationTokens
+				if a.Error == "" {
+					output := lmfpd.Output{Text: a.Answer, ExpectedCount: q.ExpectedCount}
+					if bank.Accepts(output) {
+						samples = append(samples, output)
+					} else {
+						a.Error = "有效答案不足，无法比对指纹"
+					}
+				}
+				// Persist billing correlation and safe diagnostics only.
+				a.Answer = ""
+				audit = append(audit, a)
+				if a.terminal {
+					run.Result.Error = a.Error
+				}
+				if a.Error != "" {
+					lastError = a.Error
+					failed = true
 				}
 			}
-			// Persist billing correlation and safe diagnostics only.
-			a.Answer = ""
-			audit = append(audit, a)
-			if a.terminal || ctx.Err() != nil {
-				run.Result.Error = a.Error
+			// Keep all attempts in the audit even when a sibling did not finish.
+			if run.Result.Error != "" || ctx.Err() != nil {
 				return
 			}
-			if a.Error != "" {
-				lastError = a.Error
+			if failed {
 				break
 			}
+			offset += len(batch)
 		}
 		if len(samples) == fingerprint.RequiredSamples {
 			v := bank.Score(reference, samples)

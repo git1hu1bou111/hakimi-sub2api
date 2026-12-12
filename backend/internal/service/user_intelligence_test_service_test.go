@@ -474,3 +474,47 @@ func TestUserIntelligenceGatewayBillingCorrelation(t *testing.T) {
 	require.Empty(t, answer.Error)
 	require.Equal(t, gatewayID, answer.RequestID)
 }
+
+func TestUserIntelligenceBatchesUseAvailableSlots(t *testing.T) {
+	for _, tc := range []struct{ limit, used, want int }{{0, 0, 1}, {1, 0, 1}, {3, 1, 2}, {8, 0, 3}} {
+		t.Run(fmt.Sprintf("%d-%d", tc.limit, tc.used), func(t *testing.T) {
+			k := intelligenceFixture()
+			k.User.Concurrency = tc.limit
+			k.CurrentConcurrency = tc.used
+			var calls atomic.Int32
+			ready := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Input []map[string]string }
+				if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Input) != 1 {
+					t.Error("bad challenge")
+					return
+				}
+				prompt := body.Input[0]["content"]
+				if int(calls.Add(1)) == tc.want {
+					close(ready)
+				}
+				select {
+				case <-ready:
+				case <-r.Context().Done():
+					return
+				}
+				if prompt == "one" {
+					time.Sleep(5 * time.Millisecond)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output_text": prompt})
+			}))
+			defer upstream.Close()
+			s := &UserIntelligenceTestService{endpoint: upstream.URL, client: upstream.Client()}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			qs := []lmfpd.Challenge{{Prompt: "one"}, {Prompt: "two"}, {Prompt: "three"}}
+			got := s.fingerprintBatch(ctx, k, "192.0.2.1", "gpt-6.3-astra", qs)
+			require.Len(t, got, tc.want)
+			require.Equal(t, tc.want, int(calls.Load()))
+			for i, a := range got {
+				require.Empty(t, a.Error)
+				require.Equal(t, qs[i].Prompt, a.Answer)
+			}
+		})
+	}
+}
