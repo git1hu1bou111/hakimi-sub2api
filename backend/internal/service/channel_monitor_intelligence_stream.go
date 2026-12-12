@@ -9,12 +9,13 @@ import (
 	"strings"
 )
 
-// Limit the response while Forward is writing it. A long reasoning stream
-// should stop its upstream request as soon as the probe's byte budget is spent.
+// Legacy probes buffer a small response. Fingerprints consume SSE as it
+// arrives and cancel the pinned request when the sample is complete.
 type intelligenceStreamRecorder struct {
 	*httptest.ResponseRecorder
 	cancel   context.CancelFunc
 	tooLarge bool
+	sample   *fingerprintSample
 }
 
 func (r *intelligenceStreamRecorder) fits(n int) bool {
@@ -26,6 +27,13 @@ func (r *intelligenceStreamRecorder) fits(n int) bool {
 }
 
 func (r *intelligenceStreamRecorder) Write(p []byte) (int, error) {
+	if r.sample != nil {
+		r.sample.feed(p, r.Header().Get("Content-Type"))
+		if r.sample.stopped() {
+			r.cancel()
+		}
+		return len(p), nil
+	}
 	if !r.fits(len(p)) {
 		return len(p), nil
 	}
@@ -33,6 +41,9 @@ func (r *intelligenceStreamRecorder) Write(p []byte) (int, error) {
 }
 
 func (r *intelligenceStreamRecorder) WriteString(s string) (int, error) {
+	if r.sample != nil {
+		return r.Write([]byte(s))
+	}
 	if !r.fits(len(s)) {
 		return len(s), nil
 	}

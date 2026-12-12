@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +81,8 @@ func TestFingerprintChallengeDiagnostics(t *testing.T) {
 	require.Equal(t, [3]int{2, 1, 2}, calls)
 	require.Len(t, replies, 1)
 	require.Equal(t, "red", issue.Status)
-	require.Equal(t, "invalid_response_after_retry_2:valid=1/3:issues=q1=invalid_response+invalid_response|q2=http_403|q3=insufficient_samples+ok", issue.Detail)
+	require.Equal(t, "http_403:valid=1/3:issues=q1=invalid_response+invalid_response|q2=http_403|q3=insufficient_samples+ok", issue.Detail)
+	require.False(t, fingerprintRoundRetryable(issue))
 }
 
 func TestFingerprintModelSelection(t *testing.T) {

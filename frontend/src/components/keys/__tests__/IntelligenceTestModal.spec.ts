@@ -4,6 +4,9 @@ import FingerprintTestModal from '../IntelligenceTestModal.vue'
 import { intelligenceApi, supportsFingerprint, type IntelligenceOptions, type IntelligenceRun } from '@/api/intelligence'
 import type { ApiKey } from '@/types'
 
+const { saveAs, copyToClipboard } = vi.hoisted(() => ({ saveAs: vi.fn(), copyToClipboard: vi.fn() }))
+vi.mock('file-saver', () => ({ saveAs }))
+vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard }) }))
 vi.mock('@/api/client', () => ({ apiClient: {} }))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string, args?: { n: number }) => key + (args?.n ?? ''), locale: { value: 'zh-CN' } })
@@ -97,6 +100,85 @@ describe('key fingerprint test', () => {
     expect(view.get('section').text()).toContain('keys.fingerprint.' + label)
     expect(view.get('section').text()).toContain('测试说明')
     expect(intelligenceApi.get).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('shows every round, including earlier mismatches, and exports only the selected numeric samples', async () => {
+    const report = job()
+    report.status = 'completed'
+    const sample = { text: '1 2 355', expected_count: 310 }
+    const withPrivateFields = { ...sample, key: 'do-not-export', user: 'do-not-export' }
+    const outputs = [withPrivateFields, sample, sample]
+    report.result = {
+      ...report.result, verdict: 'pass', rounds: 3,
+      evidence: {
+        sdk_version: 'v0.2.2', bank_built_at: report.created_at, bank_sha256: 'e'.repeat(64),
+        reference_model: 'gpt-6.3-astra',
+        rounds: [
+          { round: 1, verdict: 'fail', reason: 'mismatch', prediction: 'gpt-6-luna', confidence: 0.856, outputs },
+          { round: 2, verdict: 'unknown', reason: 'insufficient_samples', outputs: [sample] },
+          { round: 3, verdict: 'pass', reason: 'match', prediction: 'gpt-6.3-astra', confidence: 0.99999, outputs }
+        ]
+      }
+    }
+    vi.mocked(intelligenceApi.history).mockResolvedValue([{ ...report, result: { ...report.result, evidence: undefined } }])
+    vi.mocked(intelligenceApi.get).mockResolvedValue(report)
+    const view = await openModal()
+    expect(view.get('a').attributes('href')).toBe('https://lm.ikale.io/docs/cli/detect/')
+    await view.get('details button').trigger('click')
+    await flushPromises()
+    expect(intelligenceApi.get).toHaveBeenCalledWith(12, 'run')
+    expect(view.get('section').text()).toContain('keys.fingerprint.pass')
+    const rows = view.findAll('ol li')
+    expect(rows).toHaveLength(3)
+    expect(rows[0].text()).toContain('gpt-6-luna')
+    expect(rows[0].text()).toContain('85.6%')
+    expect(rows[0].text()).toContain('keys.fingerprint.fail')
+    expect(rows[1].text()).toContain('keys.fingerprint.incomplete')
+    expect(rows[1].text()).toContain('keys.fingerprint.samples1')
+    expect(rows[1].text()).not.toContain('keys.fingerprint.confidence')
+    expect(rows[2].text()).toContain('gpt-6.3-astra')
+    expect(rows[2].text()).toContain('>99.9%')
+    expect(view.text()).toContain('v0.2.2')
+    expect(view.text()).toContain('e'.repeat(64))
+    expect(view.text()).not.toContain('do-not-export')
+    expect(view.text()).toContain('keys.fingerprint.caveat')
+    await rows[2].get('[aria-label="keys.fingerprint.downloadRound3"]').trigger('click')
+    expect(saveAs).toHaveBeenCalledWith(expect.any(Blob), 'fingerprint-round-3.json')
+    vi.useRealTimers()
+    const data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result))
+      reader.onerror = reject
+      reader.readAsText(saveAs.mock.calls[0][0])
+    })
+    expect(JSON.parse(data)).toEqual([sample, sample, sample])
+    await rows[2].get('[aria-label="keys.fingerprint.copyRound3"]').trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith('npx lmfpd@latest --input fingerprint-round-3.json --json')
+    expect(intelligenceApi.start).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('does not offer downloads or commands for missing or non-numeric evidence', async () => {
+    const report = job()
+    report.status = 'completed'
+    report.result.evidence = {
+      sdk_version: 'v0.2.2', bank_built_at: report.created_at, bank_sha256: 'e'.repeat(64),
+      reference_model: 'reference',
+      rounds: [
+        { round: 1, verdict: 'unknown', reason: 'insufficient_samples', outputs: [] },
+        { round: 2, verdict: 'unknown', reason: 'insufficient_samples', outputs: [{ text: 'private data', expected_count: 300 }] },
+        { round: 3, verdict: 'unknown', reason: 'insufficient_samples', outputs: [{ text: '356', expected_count: 300 }] },
+      ]
+    }
+    vi.mocked(intelligenceApi.start).mockResolvedValue(report)
+    const view = await openModal()
+    await view.get('button.btn').trigger('click')
+    await flushPromises()
+    expect(view.findAll('ol li')).toHaveLength(3)
+    expect(view.find('ol button, code').exists()).toBe(false)
+    expect(view.text()).not.toContain('private data')
+    expect(saveAs).not.toHaveBeenCalled()
     view.unmount()
   })
 

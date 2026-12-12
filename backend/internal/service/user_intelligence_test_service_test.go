@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/fingerprint"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -129,6 +129,8 @@ func TestUserIntelligenceOptionsOrderAndPayload(t *testing.T) {
 }
 
 func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
+	bank, err := fingerprint.Load()
+	require.NoError(t, err)
 	raw, err := os.ReadFile("../pkg/fingerprint/testdata/6.2-replies.json")
 	require.NoError(t, err)
 	var samples map[string][]lmfpd.Output
@@ -141,6 +143,7 @@ func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
 	}{
 		{"immediate match", []string{"sol"}, "completed", "pass", 3},
 		{"eventual match", []string{"astra", "astra", "sol"}, "completed", "pass", 9},
+		{"match after partial", []string{"partial", "sol"}, "completed", "pass", 5},
 		{"recovered malformed", []string{"malformed", "sol"}, "completed", "pass", 4},
 		{"recovered gateway", []string{"502", "sol"}, "completed", "pass", 4},
 		{"all mismatch", []string{"astra", "astra", "astra"}, "completed", "fail", 9},
@@ -157,8 +160,10 @@ func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
 			for i, sample := range tc.rounds {
 				if output := samples[sample]; len(output) == 3 {
 					for _, o := range output {
-						answers = append(answers, o.Text)
+						answers = append(answers, "private prefix: "+o.Text+" private suffix")
 					}
+				} else if sample == "partial" {
+					answers = append(answers, samples["sol"][0].Text, "malformed")
 				} else {
 					answers = append(answers, sample)
 				}
@@ -172,15 +177,20 @@ func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				index := int(requests.Add(1)) - 1
 				var body struct {
-					Model  string
-					Input  []map[string]string
-					Store  bool
-					Stream bool
+					Model        string
+					Input        []map[string]string
+					Store        bool
+					Stream       bool
+					Instructions json.RawMessage `json:"instructions"`
+					MaxOutput    json.RawMessage `json:"max_output_tokens"`
 				}
 				if index >= len(answers) || r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != "gpt-6.2-sol" || body.Store || !body.Stream || len(body.Input) != 1 || body.Input[0]["content"] != "private challenge" {
 					t.Error("unexpected inference")
 					w.WriteHeader(400)
 					return
+				}
+				if body.Instructions != nil || body.MaxOutput != nil || r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("Authorization") != "Bearer test-only-key" {
+					t.Error("request is not using the default SDK payload and headers")
 				}
 				if answers[index] == "403" || answers[index] == "502" {
 					code := 403
@@ -219,6 +229,31 @@ func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
 			require.Equal(t, len(tc.rounds), final.Rounds)
 			require.Equal(t, tc.status == "failed", final.Error != "")
 			require.Equal(t, tc.status == "completed", final.Reason != "")
+			proof := final.Evidence
+			require.NotNil(t, proof)
+			require.Equal(t, fingerprint.SDKVersion, proof.SDKVersion)
+			require.Equal(t, bank.BuiltAt(), proof.BankBuiltAt)
+			require.Equal(t, bank.SHA256(), proof.BankSHA256)
+			require.Equal(t, "gpt-6.2-sol", proof.ReferenceModel)
+			require.Len(t, proof.Rounds, final.Rounds)
+			for i, round := range proof.Rounds {
+				require.Equal(t, i+1, round.Round)
+				require.NotNil(t, round.Outputs)
+				want := len(samples[tc.rounds[i]])
+				if tc.rounds[i] == "partial" {
+					want = 1
+				}
+				require.Len(t, round.Outputs, want)
+				for _, o := range round.Outputs {
+					require.Regexp(t, `^[0-9]+( [0-9]+)*$`, o.Text)
+					require.LessOrEqual(t, len(strings.Fields(o.Text)), o.ExpectedCount)
+				}
+				replayed := bank.Score(proof.ReferenceModel, round.Outputs)
+				require.Equal(t, replayed.Status, round.Verdict)
+				require.Equal(t, replayed.Reason, round.Reason)
+				require.Equal(t, replayed.Prediction, round.Prediction)
+				require.Equal(t, replayed.Confidence, round.Confidence)
+			}
 			var billed int64
 			for _, a := range answers {
 				if a != "403" && a != "502" {
@@ -237,7 +272,7 @@ func TestUserIntelligenceRetriesAndPrivateAudit(t *testing.T) {
 				require.Empty(t, entry.Answer)
 			}
 			public, _ := json.Marshal(results)
-			for _, hidden := range []string{"request_id", "private challenge", "secret upstream credential", samples["sol"][0].Text} {
+			for _, hidden := range []string{"request_id", "private challenge", "secret upstream credential", "private prefix", "private suffix", "test-only-key", samples["sol"][0].Text} {
 				require.NotContains(t, string(public), hidden)
 			}
 		})
@@ -291,7 +326,7 @@ func TestUserIntelligenceLegacyAndFingerprintHistory(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"id", "model", "kind", "status", "created_at", "deadline_at", "finished_at", "result"}).
 		AddRow(uuid.NewString(), "gpt-6.3-astra", "fingerprint", "completed", now, now, now, []byte(`{"questions":[],"verdict":"pass","rounds":1}`)).
 		AddRow(uuid.NewString(), "legacy", "questions", "completed", now, now, now, []byte(`{"questions":[{"id":"older","answer":"private"}]}`))
-	mock.ExpectQuery("SELECT id,model,kind,status,created_at,deadline_at,finished_at,result - 'html' FROM user_intelligence_tests").WithArgs(int64(7), int64(12)).WillReturnRows(rows)
+	mock.ExpectQuery("SELECT id,model,kind,status,created_at,deadline_at,finished_at,result - 'html' - 'evidence' FROM user_intelligence_tests").WithArgs(int64(7), int64(12)).WillReturnRows(rows)
 	reports, err := s.History(context.Background(), 7, 12)
 	require.NoError(t, err)
 	require.Len(t, reports, 2)
@@ -328,9 +363,23 @@ func TestUserIntelligenceStreamCompletion(t *testing.T) {
 			require.Equal(t, tc.cache, a.CacheReadTokens)
 		})
 	}
-	_, err := readIntelligenceResponse(strings.NewReader(strings.Repeat("x", userTestMaxBytes+1)), "/v1/responses", "application/json")
+	_, err := readIntelligenceResponse(strings.NewReader(strings.Repeat("x", fingerprintFrameLimit+1)), "/v1/responses", "application/json")
 	require.Error(t, err)
 }
+
+func TestUserIntelligenceLargeMetadataInNaturalCompletion(t *testing.T) {
+	pad := strings.Repeat("x", (1<<20)+1)
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses", `{"status":"completed","output_text":"42","metadata":"` + pad + `"}`},
+		{"/v1/messages", `{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"42"}],"metadata":"` + pad + `"}`},
+		{"/v1/responses", `data: {"type":"response.completed","response":{"status":"completed","output_text":"42","metadata":"` + pad + `"}}` + "\n\n"},
+	} {
+		a, err := readFingerprintSample(strings.NewReader(tc.body), tc.path, "", 300, nil)
+		require.NoError(t, err)
+		require.Equal(t, "42", a.Answer)
+	}
+}
+
 func TestUserIntelligenceResponsesMatchMonitor(t *testing.T) {
 	const usage = `{"input_tokens":61,"output_tokens":12,"input_tokens_details":{"cached_tokens":34},"cache_creation_input_tokens":4}`
 	const bare = `{"output_text":"42","usage":` + usage + `}`
@@ -367,8 +416,8 @@ func TestUserIntelligenceResponsesMatchMonitor(t *testing.T) {
 		"explicit incomplete":     `{"status":"incomplete","output_text":"42"}`,
 		"error with text":         `{"error":{"message":"secret"},"output_text":"42"}`,
 		"stream error after text": delta + `data: {"type":"error"}` + "\n\n",
-		"large joined event":      "data: " + strings.Repeat("x", userTestMaxBytes/2) + "\ndata: " + strings.Repeat("x", userTestMaxBytes/2) + "\n\n" + done,
-		"large stream":            strings.Repeat(": x\n", 2*userTestMaxBytes) + textDone + done,
+		"large joined event":      "data: " + strings.Repeat("x", fingerprintFrameLimit/2) + "\ndata: " + strings.Repeat("x", fingerprintFrameLimit/2) + "\n\n" + done,
+		"large retained stream":   strings.Repeat(": x\n", fingerprintFrameLimit/4) + textDone + done,
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, err := readIntelligenceResponse(strings.NewReader(body), "/v1/responses", "text/event-stream")
@@ -396,7 +445,7 @@ func TestUserIntelligenceGeminiViaResponses(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := &UserIntelligenceTestService{endpoint: upstream.URL, client: upstream.Client()}
-	reply := s.infer(context.Background(), k, "192.0.2.1", "gemini-4-neon", "private challenge")
+	reply := s.infer(context.Background(), k, "192.0.2.1", "gemini-4-neon", lmfpd.Challenge{Prompt: "private challenge", ExpectedCount: 300})
 	require.Empty(t, reply.Error)
 	require.Equal(t, "42", reply.Answer)
 	require.Equal(t, int64(12), reply.OutputTokens)
@@ -415,24 +464,117 @@ func TestUserIntelligenceHistoryIsolation(t *testing.T) {
 	require.ErrorIs(t, err, ErrAPIKeyNotFound)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestUserIntelligenceEvidenceDetailAndLedger(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &UserIntelligenceTestService{db: db, keys: intelligenceTestKeys{intelligenceFixture()}}
+	now, id := time.Now(), uuid.NewString()
+	const result = `{"verdict":"unknown","evidence":{"reference_model":"gpt-6.3-astra","rounds":[{"round":1,"verdict":"unknown","reason":"insufficient_samples","outputs":[]}]}}`
+	for _, settled := range []bool{false, true} {
+		mock.ExpectQuery("SELECT id,model,kind,status,created_at,deadline_at,finished_at,result FROM user_intelligence_tests WHERE id=\\$1 AND user_id=\\$2 AND api_key_id=\\$3").
+			WithArgs(id, int64(7), int64(12)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "model", "kind", "status", "created_at", "deadline_at", "finished_at", "result"}).
+				AddRow(id, "gpt-6.3-astra", "fingerprint", "failed", now, now, now, []byte(result)))
+		ledger := sqlmock.NewRows([]string{"sum", "input", "output", "cache_read", "cache_creation"})
+		if settled {
+			ledger.AddRow(0.021, 19, 305, 3, 2)
+		} else {
+			ledger.AddRow(nil, 0, 0, 0, 0)
+		}
+		mock.ExpectQuery(`SELECT sum\(u.actual_cost\).*u.user_id=\$2 AND u.api_key_id=\$3.*t.id=\$1 AND t.user_id=\$2 AND t.api_key_id=\$3.*HAVING count.*u.request_id IS NULL`).
+			WithArgs(id, int64(7), int64(12)).WillReturnRows(ledger)
+		got, err := s.Get(context.Background(), 7, 12, id)
+		require.NoError(t, err)
+		require.NotNil(t, got.Result.Evidence)
+		require.Len(t, got.Result.Evidence.Rounds, 1)
+		require.Equal(t, "gpt-6.3-astra", got.Result.Evidence.ReferenceModel)
+		if settled {
+			require.NotNil(t, got.Result.ActualCost)
+			require.Equal(t, 0.021, *got.Result.ActualCost)
+			require.Equal(t, int64(19), got.Result.InputTokens)
+			require.Equal(t, int64(305), got.Result.OutputTokens)
+			require.Equal(t, int64(3), got.Result.CacheReadTokens)
+			require.Equal(t, int64(2), got.Result.CacheCreationTokens)
+		} else {
+			require.Nil(t, got.Result.ActualCost)
+		}
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUserIntelligenceEvidenceOnlyIncludesRequestedIntegers(t *testing.T) {
+	got := fingerprintEvidenceOutput("prefix 8 unrelated text 355, 0, 1, 356, 2, 3, 4 suffix", 3)
+	require.Equal(t, lmfpd.Output{ExpectedCount: 3, Text: "355 1 2"}, got)
+}
+
+func TestUserIntelligenceCappedStream(t *testing.T) {
+	for _, platform := range []string{PlatformOpenAI, PlatformAnthropic} {
+		t.Run(platform, func(t *testing.T) {
+			k := intelligenceFixture()
+			k.Group.Platform = platform
+			text := strings.Repeat("14 39 ", 150)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var requestBody map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if platform == PlatformAnthropic {
+					fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{}}\n\n")
+					fmt.Fprintf(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":%q}}\n\n", text)
+				} else {
+					fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", text)
+				}
+				w.(http.Flusher).Flush()
+				// A well-formed terminal frame never arrives. The completed
+				// numbers are enough to stop reading and close the request.
+				select {
+				case <-req.Context().Done():
+				case <-time.After(3 * time.Second):
+					t.Error("did not stop at expected count")
+				}
+			}))
+			defer server.Close()
+			model := "gpt-6.3-astra"
+			if platform == PlatformAnthropic {
+				model = "claude-fable-5-2"
+			}
+			s := &UserIntelligenceTestService{endpoint: server.URL, client: server.Client()}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			got := s.infer(ctx, k, "192.0.2.1", model, lmfpd.Challenge{Prompt: "sample", ExpectedCount: 300})
+			require.Empty(t, got.Error)
+			require.Len(t, lmfpd.ParseNumbers(got.Answer), 300)
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
+
 func TestUserIntelligenceMessagesFingerprint(t *testing.T) {
 	k := intelligenceFixture()
 	k.Group.Platform = PlatformAnthropic
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Model    string
-			Messages []map[string]string
+			Model     string
+			Messages  []map[string]string
+			MaxTokens int `json:"max_tokens"`
 		}
 		if r.URL.Path != "/v1/messages" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != "claude-fable-5-2" || len(body.Messages) != 1 || body.Messages[0]["content"] != "private challenge" {
 			t.Error("unexpected message request")
 			w.WriteHeader(400)
 			return
 		}
+		if body.MaxTokens != 8192 || r.Header.Get("x-api-key") != k.Key || r.Header.Get("anthropic-version") != "2023-06-01" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected SDK Messages limits or credentials")
+		}
 		fmt.Fprint(w, `{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"numbers"}],"usage":{"input_tokens":50,"output_tokens":100}}`)
 	}))
 	defer upstream.Close()
 	s := &UserIntelligenceTestService{endpoint: upstream.URL, client: upstream.Client()}
-	reply := s.infer(context.Background(), k, "192.0.2.1", "claude-fable-5-2", "private challenge")
+	reply := s.infer(context.Background(), k, "192.0.2.1", "claude-fable-5-2", lmfpd.Challenge{Prompt: "private challenge", ExpectedCount: 300})
 	require.Empty(t, reply.Error)
 	require.Equal(t, "numbers", reply.Answer)
 	require.Equal(t, int64(100), reply.OutputTokens)
@@ -470,7 +612,7 @@ func TestUserIntelligenceGatewayBillingCorrelation(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := &UserIntelligenceTestService{endpoint: upstream.URL, client: upstream.Client()}
-	answer := s.infer(context.Background(), intelligenceFixture(), "192.0.2.1", "gpt-6-astra", "test")
+	answer := s.infer(context.Background(), intelligenceFixture(), "192.0.2.1", "gpt-6-astra", lmfpd.Challenge{Prompt: "test", ExpectedCount: 300})
 	require.Empty(t, answer.Error)
 	require.Equal(t, gatewayID, answer.RequestID)
 }
@@ -507,7 +649,7 @@ func TestUserIntelligenceBatchesUseAvailableSlots(t *testing.T) {
 			s := &UserIntelligenceTestService{endpoint: upstream.URL, client: upstream.Client()}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			qs := []lmfpd.Challenge{{Prompt: "one"}, {Prompt: "two"}, {Prompt: "three"}}
+			qs := []lmfpd.Challenge{{Prompt: "one", ExpectedCount: 300}, {Prompt: "two", ExpectedCount: 301}, {Prompt: "three", ExpectedCount: 302}}
 			got := s.fingerprintBatch(ctx, k, "192.0.2.1", "gpt-6.3-astra", qs)
 			require.Len(t, got, tc.want)
 			require.Equal(t, tc.want, int(calls.Load()))

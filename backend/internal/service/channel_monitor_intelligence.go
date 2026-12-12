@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/fingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -151,7 +153,8 @@ func NewChannelMonitorIntelligence(repo IntelligenceRepository, v2 ChannelMonito
 
 func (s *ChannelMonitorIntelligence) Start() {
 	s.startOnce.Do(func() {
-		s.wg.Add(2)
+		s.wg.Add(3)
+		go func() { defer s.wg.Done(); fingerprint.RunUpdater(s.ctx) }()
 		go func() {
 			defer s.wg.Done()
 			// Allow the local gateway to start accepting requests before probing.
@@ -560,10 +563,10 @@ func (s *ChannelMonitorIntelligence) probeAccountOnce(ctx context.Context, accou
 }
 
 func (s *ChannelMonitorIntelligence) probeAccountWithKeyOnce(parent context.Context, account *Account, key *APIKey, model string) (IntelligencePoint, time.Duration) {
-	return s.sendAccountProbe(parent, account, key, model, IntelligencePrompt, false, classifyIntelligenceText)
+	return s.sendAccountProbe(parent, account, key, model, IntelligencePrompt, 0, classifyIntelligenceText)
 }
 
-func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, account *Account, key *APIKey, model, prompt string, fingerprint bool, interpret func(string) IntelligencePoint) (IntelligencePoint, time.Duration) {
+func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, account *Account, key *APIKey, model, prompt string, expected int, interpret func(string) IntelligencePoint) (IntelligencePoint, time.Duration) {
 	ctx, cancel := context.WithCancel(withIntelligenceProbeDeadline(parent))
 	defer cancel()
 	point := IntelligencePoint{Status: "red", Detail: "response_error"}
@@ -572,14 +575,25 @@ func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, ac
 		return point, 0
 	}
 	body := map[string]any{"model": model, "input": []map[string]string{{"role": "user", "content": prompt}}, "stream": true, "store": false}
-	if fingerprint {
-		body["instructions"] = "Follow the user's number-writing instructions. Do not use tools."
+	if expected > 0 {
+		// Use the official request body. Forward supplies the account credential
+		// and chooses the actual upstream URL, both of which must stay private.
+		req, buildErr := lmfpd.BuildRequest(lmfpd.DetectConfig{BaseURL: "https://localhost/v1", APIKey: "internal", Model: model, API: lmfpd.APIResponses}, prompt)
+		if buildErr != nil {
+			return IntelligencePoint{Status: "red", Detail: "request_error"}, 0
+		}
+		body = req.Body
 	} else {
 		body["input"] = []map[string]any{{"type": "message", "role": "user", "content": []map[string]string{{"type": "input_text", "text": prompt}}}}
 		body["reasoning"] = map[string]string{"effort": "medium"}
 	}
 	payload, _ := json.Marshal(body)
 	recorder := &intelligenceStreamRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	if expected > 0 {
+		timer := time.AfterFunc(fingerprintFirstByteTimeout, cancel)
+		defer timer.Stop()
+		recorder.sample = &fingerprintSample{expected: expected, path: "/v1/responses", firstByte: func() { timer.Stop() }}
+	}
 	c, _ := gin.CreateTestContext(recorder)
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload)).WithContext(ctx)
@@ -591,7 +605,16 @@ func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, ac
 		c.Request.Header.Set("Authorization", "Bearer "+key.Key)
 	}
 	_, err := s.accountTest.openaiGatewayService.Forward(ctx, c, account, payload)
-	if parent.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+	if sample := recorder.sample; sample != nil {
+		sample.finish()
+		if parent.Err() != nil || (!sample.stopped() && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded))) {
+			point.Detail = "timeout"
+			if sample.queued {
+				point.Detail = "queue_timeout"
+			}
+			return point, 0
+		}
+	} else if parent.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		point.Detail = intelligenceTimeoutReason(recorder.Body.String())
 		return point, 0
 	}
@@ -617,6 +640,13 @@ func (s *ChannelMonitorIntelligence) sendAccountProbe(parent context.Context, ac
 	if status := c.Writer.Status(); status < 200 || status >= 300 {
 		point.Detail = fmt.Sprintf("http_%d", status)
 		return point, intelligenceRetryAfter(recorder.Header().Get("Retry-After"), time.Now())
+	}
+	if sample := recorder.sample; sample != nil {
+		if err != nil && !sample.stopped() && sample.kept.Len() == 0 {
+			point.Detail = "timeout_or_read_error"
+			return point, 0
+		}
+		return sample.result(interpret), 0
 	}
 	result := interpretIntelligenceStream(recorder.Body.String(), interpret)
 	if err != nil {
@@ -735,7 +765,7 @@ func (s *ChannelMonitorIntelligence) AccountHistory(ctx context.Context, ids []i
 		for _, model := range visible {
 			view := IntelligenceUptime{
 				Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()), TimeoutSeconds: int(fingerprintTimeout.Seconds()),
-				RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()), Status: "unknown",
+				RetryMaxAttempts: fingerprintMaxRounds, RetryBudgetSeconds: int(fingerprintBudget.Seconds()), Status: "unknown",
 				Points: []IntelligencePoint{}, WindowStart: start, BucketSeconds: 60, WindowPoints: IntelligenceSlots,
 			}
 			if records := points[source{id, model}]; len(records) > 0 {
@@ -829,7 +859,7 @@ func (s *ChannelMonitorIntelligence) attachFingerprintModel(ctx context.Context,
 		view := &IntelligenceUptime{
 			Source: "account", Model: model, IntervalSeconds: int(fingerprintInterval.Seconds()),
 			TimeoutSeconds: int(fingerprintTimeout.Seconds()), Status: "unknown", Points: history,
-			RetryMaxAttempts: fingerprintAttempts, RetryBudgetSeconds: int(fingerprintBudget.Seconds()),
+			RetryMaxAttempts: fingerprintMaxRounds, RetryBudgetSeconds: int(fingerprintBudget.Seconds()),
 			WindowStart: start, BucketSeconds: int(IntelligenceInterval.Seconds()), WindowPoints: IntelligenceSlots,
 			AnswerBuckets: answers[*row.GroupID],
 		}

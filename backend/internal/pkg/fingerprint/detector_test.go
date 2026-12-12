@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/stretchr/testify/require"
 )
 

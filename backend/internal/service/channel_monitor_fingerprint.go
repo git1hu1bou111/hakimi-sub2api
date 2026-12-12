@@ -7,16 +7,15 @@ import (
 	"sync"
 	"time"
 
-	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/fingerprint"
 )
 
 const (
 	fingerprintInterval     = 5 * time.Minute
-	fingerprintTimeout      = 220 * time.Second
+	fingerprintTimeout      = fingerprintFirstByteTimeout
 	fingerprintRoundReserve = 30 * time.Second
-	fingerprintAttempts     = 2
-	fingerprintBackoff      = 5 * time.Second
+	fingerprintAttempts     = 1
 	fingerprintMaxRounds    = 3
 	fingerprintBudget       = fingerprintInterval - 15*time.Second
 )
@@ -51,7 +50,7 @@ func scoreFingerprintRounds(ctx context.Context, until time.Time, run func(conte
 			break
 		}
 		// Allow long queues while reserving time for additional rounds when feasible.
-		// A failed question can still retry early within its round.
+		// A retry always starts a fresh round, never a paid fourth sample.
 		reserve := time.Duration(fingerprintMaxRounds-len(history)-1) * fingerprintRoundReserve
 		roundEnd := deadline
 		if remaining >= reserve+fingerprintTimeout {
@@ -94,7 +93,7 @@ func (s *ChannelMonitorIntelligence) fingerprintRound(ctx context.Context, accou
 	if err != nil {
 		return IntelligencePoint{Status: "red", Detail: "challenge_error"}
 	}
-	policy := intelligenceRetryPolicy{attempts: fingerprintAttempts, timeout: fingerprintTimeout, budget: fingerprintBudget, backoff: fingerprintBackoff}
+	policy := intelligenceRetryPolicy{attempts: fingerprintAttempts, timeout: fingerprintBudget, budget: fingerprintBudget}
 	outputs, problem := collectFingerprint(ctx, challenges, policy, func(attempt context.Context, q lmfpd.Challenge) (string, IntelligencePoint, time.Duration) {
 		// Hold one account slot per actual HTTP request, including retries.
 		for i, gate := range []chan struct{}{accountSlots, s.fingerprintSlots} {
@@ -114,11 +113,12 @@ func (s *ChannelMonitorIntelligence) fingerprintRound(ctx context.Context, accou
 			defer slot.ReleaseFunc()
 		}
 		var answer string
-		point, delay := s.sendAccountProbe(attempt, account, nil, model, q.Prompt, true, func(text string) IntelligencePoint {
-			if !bank.Accepts(lmfpd.Output{Text: text, ExpectedCount: q.ExpectedCount}) {
+		point, delay := s.sendAccountProbe(attempt, account, nil, model, q.Prompt, q.ExpectedCount, func(text string) IntelligencePoint {
+			output := fingerprintEvidenceOutput(text, q.ExpectedCount)
+			if !bank.Accepts(output) {
 				return IntelligencePoint{Status: "red", Detail: "insufficient_samples"}
 			}
-			answer = text
+			answer = output.Text
 			return IntelligencePoint{Status: "green"}
 		})
 		return answer, point, delay
@@ -171,7 +171,7 @@ func collectFingerprint(ctx context.Context, questions []lmfpd.Challenge, policy
 	}
 	pending.Wait()
 	// Retain each question's attempt codes in challenge order, never reply
-	// text. Keep the leading reason stable for older account-history clients.
+	// text. A non-retryable failure must dominate regardless of question order.
 	valid := outputs[:0]
 	var issue IntelligencePoint
 	var trace []string
@@ -184,7 +184,7 @@ func collectFingerprint(ctx context.Context, questions []lmfpd.Challenge, policy
 			trace = append(trace, fmt.Sprintf("q%d=%s", i+1, strings.Join(codes, "+")))
 		}
 		if p.Status != "" {
-			if issue.Status == "" {
+			if issue.Status == "" || (fingerprintRoundRetryable(issue) && !fingerprintRoundRetryable(p)) {
 				issue = p
 			}
 			continue

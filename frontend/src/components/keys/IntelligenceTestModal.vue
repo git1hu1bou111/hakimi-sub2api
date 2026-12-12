@@ -1,6 +1,22 @@
 <template>
   <BaseDialog :show="show" :title="t('keys.fingerprint.title')" @close="$emit('close')">
     <div class="space-y-4 text-sm">
+      <div v-if="options?.kind === 'fingerprint' || run?.result.evidence" class="rounded-xl bg-gray-50 p-3 text-xs leading-relaxed dark:bg-dark-700">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <strong class="inline-flex items-center gap-1.5 font-semibold">
+            <Icon name="beaker" size="sm" aria-hidden="true" />
+            {{ t('keys.fingerprint.method') }}
+          </strong>
+          <a
+            href="https://lm.ikale.io/docs/cli/detect/" target="_blank" rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 font-medium text-primary-700 hover:underline dark:text-primary-300"
+          >
+            {{ t('keys.fingerprint.methodDocs') }}
+            <Icon name="externalLink" size="xs" aria-hidden="true" />
+          </a>
+        </div>
+        <p class="mt-1 text-gray-600 dark:text-dark-300">{{ t('keys.fingerprint.methodInfo') }}</p>
+      </div>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <label for="fingerprint-model" class="font-medium">{{ t('keys.fingerprint.model') }}</label>
         <span v-if="apiKey.group" class="break-all text-xs text-gray-500 dark:text-dark-300">
@@ -57,6 +73,11 @@
         </template>
       </section>
 
+      <FingerprintEvidence
+        v-if="run?.kind === 'fingerprint' && run.result.evidence?.rounds?.length"
+        :key="run.id" :evidence="run.result.evidence"
+      />
+
       <div v-if="error" role="alert" class="rounded-xl bg-amber-50 p-3 text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
         {{ error }}
         <button v-if="!submitting" type="button" class="ml-1 underline" @click="load">
@@ -101,6 +122,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Icon from '@/components/icons/Icon.vue'
+import FingerprintEvidence from './FingerprintEvidence.vue'
 import { intelligenceApi, type IntelligenceOptions, type IntelligenceRun } from '@/api/intelligence'
 import type { ApiKey } from '@/types'
 

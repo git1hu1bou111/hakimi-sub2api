@@ -19,6 +19,23 @@ export interface IntelligenceOptions {
   timeout_seconds: number
 }
 
+export interface FingerprintRound {
+  round: number
+  verdict: 'pass' | 'fail' | 'unknown'
+  reason: string
+  prediction?: string
+  confidence?: number
+  outputs: { text: string; expected_count: number }[]
+}
+
+export interface FingerprintEvidence {
+  sdk_version: string
+  bank_built_at: string
+  bank_sha256: string
+  reference_model: string
+  rounds: FingerprintRound[]
+}
+
 export interface IntelligenceRun {
   id: string
   model: string
@@ -31,6 +48,7 @@ export interface IntelligenceRun {
     verdict?: 'pass' | 'fail' | 'unknown'
     reason?: string
     rounds?: number
+    evidence?: FingerprintEvidence
     error?: string
     questions: LegacyQuestion[]
     html?: string

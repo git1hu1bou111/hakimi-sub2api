@@ -15,11 +15,12 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	lmfpd "github.com/Ikaleio/lm-detector/sdk/go"
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -57,7 +58,7 @@ func NewUserIntelligenceTestService(keys *APIKeyService, db *sql.DB, cfg *config
 	}
 	return &UserIntelligenceTestService{db: db, keys: keys, endpoint: strings.TrimRight(endpoint, "/"), client: &http.Client{
 		Timeout: userTestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: fingerprintTimeout},
+		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: fingerprintFirstByteTimeout},
 	}}
 }
 
@@ -77,9 +78,10 @@ type UserIntelligenceQuestion struct {
 	Answer string `json:"answer,omitempty"`
 }
 type UserIntelligenceResult struct {
-	Verdict string `json:"verdict,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Rounds  int    `json:"rounds,omitempty"`
+	Verdict  string                   `json:"verdict,omitempty"`
+	Reason   string                   `json:"reason,omitempty"`
+	Rounds   int                      `json:"rounds,omitempty"`
+	Evidence *UserFingerprintEvidence `json:"evidence,omitempty"`
 	// Retain the old reports for read-only history.
 	Questions           []UserIntelligenceQuestion `json:"questions"`
 	HTML                string                     `json:"html,omitempty"`
@@ -91,6 +93,38 @@ type UserIntelligenceResult struct {
 	CacheCreationTokens int64                      `json:"cache_creation_tokens"`
 	ActualCost          *float64                   `json:"actual_cost,omitempty"`
 }
+
+// These are the exact, replayable inputs to the SDK. Never expose gateway
+// credentials, request IDs, prompts, raw frames or arbitrary provider text.
+type UserFingerprintEvidence struct {
+	SDKVersion     string                 `json:"sdk_version"`
+	BankBuiltAt    string                 `json:"bank_built_at"`
+	BankSHA256     string                 `json:"bank_sha256"`
+	ReferenceModel string                 `json:"reference_model"`
+	Rounds         []UserFingerprintRound `json:"rounds"`
+}
+
+type UserFingerprintRound struct {
+	Round      int            `json:"round"`
+	Verdict    string         `json:"verdict"`
+	Reason     string         `json:"reason"`
+	Prediction string         `json:"prediction,omitempty"`
+	Confidence *float64       `json:"confidence,omitempty"`
+	Outputs    []lmfpd.Output `json:"outputs"`
+}
+
+func fingerprintEvidenceOutput(answer string, expected int) lmfpd.Output {
+	numbers := lmfpd.ParseNumbers(answer)
+	var text strings.Builder
+	for i, n := range numbers[:min(len(numbers), max(0, expected))] {
+		if i > 0 {
+			text.WriteByte(' ')
+		}
+		text.WriteString(strconv.Itoa(n))
+	}
+	return lmfpd.Output{Text: text.String(), ExpectedCount: expected}
+}
+
 type UserIntelligenceRun struct {
 	ID         string                 `json:"id"`
 	Model      string                 `json:"model"`
@@ -164,14 +198,14 @@ func (s *UserIntelligenceTestService) ownedKey(ctx context.Context, userID, keyI
 	return k, nil
 }
 
-func (s *UserIntelligenceTestService) request(ctx context.Context, k *APIKey, clientIP, method, path, requestID string, body []byte) (*http.Response, error) {
+func (s *UserIntelligenceTestService) request(ctx context.Context, headers map[string]string, clientIP, method, path, requestID string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, s.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+k.Key)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("User-Agent", "hakimi-user-fingerprint-test/1.0")
 	if requestID != "" {
 		req.Header.Set("X-Request-ID", requestID)
@@ -191,7 +225,7 @@ func (s *UserIntelligenceTestService) Options(ctx context.Context, userID, keyID
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	resp, err := s.request(ctx, k, clientIP, "GET", "/v1/models", "", nil)
+	resp, err := s.request(ctx, map[string]string{"Authorization": "Bearer " + k.Key}, clientIP, "GET", "/v1/models", "", nil)
 	if err != nil {
 		return nil, infraerrors.ServiceUnavailable("TEST_MODELS_UNAVAILABLE", "暂时无法读取分组模型，请稍后再试")
 	}
@@ -305,7 +339,7 @@ func (s *UserIntelligenceTestService) fingerprintBatch(ctx context.Context, k *A
 				}
 			}()
 			started := time.Now()
-			batch[i] = s.infer(ctx, k, ip, model, pending[i].Prompt)
+			batch[i] = s.infer(ctx, k, ip, model, pending[i])
 			batch[i].ElapsedMS = time.Since(started).Milliseconds()
 		}()
 	}
@@ -345,6 +379,12 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 	// Respect the key's own concurrency. Never reuse replies across rounds.
 	// Each round has three fresh samples and one full match ends the run.
 	const rounds = 3
+	// Pin one immutable bank for the whole run, including any retries.
+	proof := &UserFingerprintEvidence{
+		SDKVersion: fingerprint.SDKVersion, BankBuiltAt: bank.BuiltAt(), BankSHA256: bank.SHA256(),
+		ReferenceModel: bank.ReferenceID(reference), Rounds: make([]UserFingerprintRound, 0, rounds),
+	}
+	run.Result.Evidence = proof
 	var mismatch, complete bool
 	var lastError string
 	for n := 1; n <= rounds && ctx.Err() == nil; n++ {
@@ -354,7 +394,11 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 			return
 		}
 		run.Result.Rounds = n
-		samples := make([]lmfpd.Output, 0, len(questions))
+		proof.Rounds = append(proof.Rounds, UserFingerprintRound{
+			Round: n, Verdict: fingerprint.Unknown, Reason: "insufficient_samples",
+			Outputs: make([]lmfpd.Output, 0, len(questions)),
+		})
+		round := &proof.Rounds[n-1]
 		for offset := 0; offset < len(questions); {
 			if ctx.Err() != nil {
 				return
@@ -375,9 +419,9 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 				run.Result.CacheReadTokens += a.CacheReadTokens
 				run.Result.CacheCreationTokens += a.CacheCreationTokens
 				if a.Error == "" {
-					output := lmfpd.Output{Text: a.Answer, ExpectedCount: q.ExpectedCount}
+					output := fingerprintEvidenceOutput(a.Answer, q.ExpectedCount)
 					if bank.Accepts(output) {
-						samples = append(samples, output)
+						round.Outputs = append(round.Outputs, output)
 					} else {
 						a.Error = "有效答案不足，无法比对指纹"
 					}
@@ -402,8 +446,10 @@ func (s *UserIntelligenceTestService) execute(run UserIntelligenceRun, userID, k
 			}
 			offset += len(batch)
 		}
-		if len(samples) == fingerprint.RequiredSamples {
-			v := bank.Score(reference, samples)
+		if len(round.Outputs) == fingerprint.RequiredSamples {
+			v := bank.Score(reference, round.Outputs)
+			round.Verdict, round.Reason = v.Status, v.Reason
+			round.Prediction, round.Confidence = v.Prediction, v.Confidence
 			last := &audit[len(audit)-1]
 			last.Verdict, last.Reason = v.Status, v.Reason
 			complete = true
@@ -454,11 +500,27 @@ func (s *UserIntelligenceTestService) Get(ctx context.Context, userID, keyID int
 	if err != nil {
 		return nil, err
 	}
-	// Read the real ledger, including every internal attempt, never estimate a fee.
+	// On an early SSE cut the final usage event may not have arrived. Don't
+	// expose a partial bill while successful requests await ledger entries.
+	if run.Status == "running" {
+		return run, nil
+	}
 	var cost sql.NullFloat64
-	err = s.db.QueryRowContext(ctx, `SELECT sum(u.actual_cost) FROM usage_logs u WHERE u.user_id=$2 AND u.api_key_id=$3 AND u.request_id IN (SELECT prefix || (a->>'request_id') FROM user_intelligence_tests t CROSS JOIN LATERAL jsonb_array_elements(t.audit) a CROSS JOIN (VALUES ('client:'),('local:')) p(prefix) WHERE t.id=$1 AND t.user_id=$2 AND t.api_key_id=$3)`, id, userID, keyID).Scan(&cost)
+	var input, output, read, write int64
+	err = s.db.QueryRowContext(ctx, `SELECT sum(u.actual_cost),
+			coalesce(sum(u.input_tokens),0), coalesce(sum(u.output_tokens),0),
+			coalesce(sum(u.cache_read_tokens),0), coalesce(sum(u.cache_creation_tokens),0)
+		FROM user_intelligence_tests t
+			CROSS JOIN LATERAL jsonb_array_elements(t.audit) a
+			LEFT JOIN usage_logs u ON u.user_id=$2 AND u.api_key_id=$3
+				AND u.request_id IN ('client:' || (a->>'request_id'), 'local:' || (a->>'request_id'))
+		WHERE t.id=$1 AND t.user_id=$2 AND t.api_key_id=$3
+		HAVING count(*) FILTER (WHERE a->>'error' IS NULL AND u.request_id IS NULL) = 0`,
+		id, userID, keyID).Scan(&cost, &input, &output, &read, &write)
 	if err == nil && cost.Valid {
 		run.Result.ActualCost = &cost.Float64
+		run.Result.InputTokens, run.Result.OutputTokens = input, output
+		run.Result.CacheReadTokens, run.Result.CacheCreationTokens = read, write
 	}
 	return run, nil
 }
@@ -466,7 +528,7 @@ func (s *UserIntelligenceTestService) History(ctx context.Context, userID, keyID
 	if _, err := s.ownedKey(ctx, userID, keyID, "", false); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,model,kind,status,created_at,deadline_at,finished_at,result - 'html' FROM user_intelligence_tests WHERE user_id=$1 AND api_key_id=$2 ORDER BY created_at DESC LIMIT 20`, userID, keyID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,model,kind,status,created_at,deadline_at,finished_at,result - 'html' - 'evidence' FROM user_intelligence_tests WHERE user_id=$1 AND api_key_id=$2 ORDER BY created_at DESC LIMIT 20`, userID, keyID)
 	if err != nil {
 		return nil, err
 	}
@@ -504,23 +566,29 @@ func scanUserTest(row interface{ Scan(...any) error }) (*UserIntelligenceRun, er
 	return &r, nil
 }
 
-func (s *UserIntelligenceTestService) infer(parent context.Context, k *APIKey, clientIP, model, prompt string) userTestAttempt {
-	ctx, cancel := context.WithTimeout(parent, fingerprintTimeout)
-	defer cancel()
+func (s *UserIntelligenceTestService) infer(parent context.Context, k *APIKey, clientIP, model string, q lmfpd.Challenge) userTestAttempt {
 	a := userTestAttempt{RequestID: uuid.NewString()}
-	path := "/v1/responses"
-	payload := map[string]any{
-		"model": model, "input": []map[string]string{{"role": "user", "content": prompt}},
-		"instructions": "Follow the user's number-writing instructions. Do not use tools.",
-		"stream":       true, "store": false, "max_output_tokens": 4096,
-	}
+	path, protocol := "/v1/responses", lmfpd.APIResponses
 	claudeRequest := (k.Group.Platform == PlatformAntigravity || k.Group.Platform == PlatformComposite) && strings.HasPrefix(strings.ToLower(model), "claude-")
 	if k.Group.Platform == PlatformAnthropic || claudeRequest {
-		path = "/v1/messages"
-		payload = map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": prompt}}, "stream": true, "max_tokens": 4096}
+		path, protocol = "/v1/messages", lmfpd.APIMessages
 	}
-	data, _ := json.Marshal(payload)
-	resp, err := s.request(ctx, k, clientIP, "POST", path, a.RequestID, data)
+	// The SDK builds the wire payload and headers only. Always send through
+	// our authenticated loopback gateway with the existing client IP and IDs.
+	req, err := lmfpd.BuildRequest(lmfpd.DetectConfig{
+		BaseURL: s.endpoint + path, API: protocol, APIKey: k.Key, Model: model,
+	}, q.Prompt)
+	if err != nil {
+		a.terminal = true
+		a.Error = "无法构建指纹测试请求"
+		return a
+	}
+	data, _ := json.Marshal(req.Body)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	timer := time.AfterFunc(fingerprintFirstByteTimeout, cancel)
+	defer timer.Stop()
+	resp, err := s.request(ctx, req.Headers, clientIP, "POST", path, a.RequestID, data)
 	if err != nil {
 		a.Error = "连接失败或请求超时，本轮未完成"
 		return a
@@ -538,7 +606,7 @@ func (s *UserIntelligenceTestService) infer(parent context.Context, k *APIKey, c
 		a.Error = fmt.Sprintf("请求失败（HTTP %d），请检查余额、密钥权限或稍后再试", resp.StatusCode)
 		return a
 	}
-	parsed, err := readIntelligenceResponse(resp.Body, path, resp.Header.Get("Content-Type"))
+	parsed, err := readFingerprintSample(resp.Body, path, resp.Header.Get("Content-Type"), q.ExpectedCount, func() { timer.Stop() })
 	parsed.RequestID = a.RequestID
 	if err != nil {
 		parsed.Error = "响应不完整、超时或超出长度限制，本轮未完成"
@@ -546,48 +614,24 @@ func (s *UserIntelligenceTestService) infer(parent context.Context, k *APIKey, c
 	return parsed
 }
 
-// Responses may arrive as a complete JSON object despite stream=true, or
-// as SSE with a missing/incorrect Content-Type. Use the same text acceptance
-// rules as account probes and the gateway's own usage parser for both paths.
+// After incremental collection, only relevant events remain here. Responses
+// may be JSON despite stream=true, or SSE with the wrong Content-Type.
 func readUserFingerprintResponses(body io.Reader) (userTestAttempt, error) {
 	var a userTestAttempt
-	const maxStream = 8 * userTestMaxBytes
-	raw, err := io.ReadAll(io.LimitReader(body, maxStream+1))
+	raw, err := io.ReadAll(io.LimitReader(body, fingerprintFrameLimit+1))
 	if err != nil {
 		return a, err
 	}
-	if len(raw) > maxStream {
+	if len(raw) > fingerprintFrameLimit {
 		return a, errors.New("oversize stream")
 	}
 	raw = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\uFEFF")))
 	payload := string(raw)
-	var stream bool
-	eventBytes := 0
-	for line := range strings.SplitSeq(payload, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if line == "" {
-			eventBytes = 0
-			continue
-		}
-		if len(line) > userTestMaxBytes {
-			return a, errors.New("oversize line")
-		}
-		if strings.HasPrefix(line, "data:") {
-			stream = true
-			eventBytes += len(line)
-			if eventBytes > userTestMaxBytes {
-				return a, errors.New("oversize event")
-			}
-		}
-	}
 	var usage OpenAIUsage
-	if stream {
+	if bodyHasSSEFraming(raw) {
 		var parser OpenAIGatewayService
 		usage = *parser.parseSSEUsageFromBody(payload)
 	} else {
-		if len(raw) > userTestMaxBytes {
-			return a, errors.New("oversize response")
-		}
 		usage, _ = extractOpenAIUsageFromJSONBytes(raw)
 	}
 	a.InputTokens = int64(usage.InputTokens)
@@ -595,7 +639,7 @@ func readUserFingerprintResponses(body io.Reader) (userTestAttempt, error) {
 	a.CacheReadTokens = int64(usage.CacheReadInputTokens)
 	a.CacheCreationTokens = int64(usage.CacheCreationInputTokens)
 	verdict := interpretIntelligenceStream(payload, func(text string) IntelligencePoint {
-		if len(text) > userTestMaxBytes || strings.TrimSpace(text) == "" {
+		if len(text) > fingerprintAnswerLimit || strings.TrimSpace(text) == "" {
 			return IntelligencePoint{Status: "red"}
 		}
 		a.Answer = text
@@ -617,8 +661,8 @@ func readIntelligenceResponse(body io.Reader, path, contentType string) (userTes
 		return a, errors.New("unexpected protocol")
 	}
 	if !strings.Contains(contentType, "text/event-stream") {
-		raw, err := io.ReadAll(io.LimitReader(body, userTestMaxBytes+1))
-		if err != nil || len(raw) > userTestMaxBytes {
+		raw, err := io.ReadAll(io.LimitReader(body, fingerprintFrameLimit+1))
+		if err != nil || len(raw) > fingerprintFrameLimit {
 			return a, errors.New("oversize response")
 		}
 		var b struct {
@@ -635,6 +679,9 @@ func readIntelligenceResponse(body io.Reader, path, contentType string) (userTes
 		}
 		for _, c := range b.Content {
 			if c.Type == "text" {
+				if len(c.Text) > fingerprintAnswerLimit-len(a.Answer) {
+					return a, errors.New("oversize text")
+				}
 				a.Answer += c.Text
 			}
 		}
@@ -644,9 +691,9 @@ func readIntelligenceResponse(body io.Reader, path, contentType string) (userTes
 		}
 		return a, nil
 	}
-	reader := io.LimitReader(body, 8*userTestMaxBytes)
+	reader := io.LimitReader(body, fingerprintFrameLimit)
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), userTestMaxBytes)
+	scanner.Buffer(make([]byte, 64*1024), fingerprintFrameLimit)
 	complete := false
 	stopReason := ""
 	seenStart := false
@@ -711,7 +758,7 @@ func readIntelligenceResponse(body io.Reader, path, contentType string) (userTes
 		case "message_stop":
 			complete = seenStart && stopReason == "end_turn"
 		}
-		if len(a.Answer) > userTestMaxBytes {
+		if len(a.Answer) > fingerprintAnswerLimit {
 			return errors.New("oversize text")
 		}
 		return nil
@@ -732,7 +779,7 @@ func readIntelligenceResponse(body io.Reader, path, contentType string) (userTes
 				_ = eventData.WriteByte('\n')
 			}
 			_, _ = eventData.WriteString(strings.TrimPrefix(line, "data:"))
-			if eventData.Len() > userTestMaxBytes {
+			if eventData.Len() > fingerprintFrameLimit {
 				return a, errors.New("oversize event")
 			}
 		}
