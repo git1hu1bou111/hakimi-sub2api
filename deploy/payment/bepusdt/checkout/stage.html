@@ -1,0 +1,140 @@
+<!-- Hakimi BEpusdt checkout / external official theme -->
+<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden" xmlns="http://www.w3.org/2000/svg"><defs>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12.5" height="12.5" rx="2.6"/><path d="M15.8 5V4.8a2 2 0 0 0-2-2h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2H5"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+<symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><path d="M9.3 9c.3-3.5 6.3-3.3 5.6.4-.4 2-2.9 1.8-2.9 4.2M12 17h.01" stroke-width="2"/></symbol>
+<symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M2.5 12h19"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-time" viewBox="0 0 24 24"><circle cx="12" cy="13.7" r="8.1"/><path d="M12 10v4l2.5 1.5M9.4 2h5.2M12 2v3.3M18 7l1.7-1.7"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+<symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M3 12h18"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4L3.4 10M3.5 4v6h6M4 13a8 8 0 0 0 14 4l2.6-3M20.5 20v-6h-6"/></symbol>
+<symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.4 4.4a1.85 1.85 0 0 1 3.2 0l8.2 14.1a1.8 1.8 0 0 1-1.6 2.7H3.8a1.8 1.8 0 0 1-1.6-2.7z"/><path d="M12 9v4.65M12 17.3h.01" stroke-width="2.3"/></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0Q12 28 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-zoom" viewBox="0 0 24 24"><circle cx="10.3" cy="10.3" r="7.3"/><path d="m16 16 5 5M7.3 10.3h6m-3-3v6"/></symbol>
+<symbol id="i-receipt" viewBox="0 0 24 24"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21zM9 8h6M9 12h5"/></symbol>
+<symbol id="i-cross" viewBox="0 0 24 24"><path d="m7 7 10 10m0-10L7 17"/></symbol>
+</defs></svg>
+<section id="checkoutLoading" aria-live="polite"><span id="loadingText">正在读取订单…</span>
+<button id="retryLoad" hidden type="button">重新加载</button></section>
+<div id="paymentStage" data-skin="mint-v1" style="display:none">
+<header>
+<div class="bar">
+ <div class="merchantBrand"><svg width="36" height="36" viewBox="0 0 40 40" aria-hidden="true"><defs><linearGradient id="logoGrad" x1=".15" y1="0" x2=".9" y2="1"><stop stop-color="#10c8a1"/><stop offset="1" stop-color="#039373"/></linearGradient></defs><rect x="1" y="1" width="38" height="38" rx="11" fill="url(#logoGrad)"/><path d="M12 10h11.5C32 10 32 19 26.8 19.7 33.2 21.2 31.3 30.2 23 30.2H10l2.4-4.8H23c3.4 0 3.6-3.4.4-3.4h-9.3l2.1-4.1h6.4c3 0 3-3.3.2-3.3H9.6z" fill="white"/><path d="M10.4 17.9h3.2L11.4 22H8.2Z" fill="#abffde"/></svg><strong>BEpusdt</strong><span class="split"></span><span data-t="checkout">收银台</span></div>
+ <nav>
+ <div class="menuWrap"><button id="lang" class="flat" aria-expanded="false" aria-controls="languages"><svg class="i i-globe" aria-hidden="true"><use href="#i-globe"/></svg><span id="locale">简体中文</span><svg class="i i-down" aria-hidden="true"><use href="#i-down"/></svg></button>
+ <div id="languages" class="menu" hidden><button data-lang="zh">简体中文</button><button data-lang="en">English</button></div></div>
+ <span class="split"></span><button class="flat" id="help"><svg class="i i-help" aria-hidden="true"><use href="#i-help"/></svg><span data-t="help">支付帮助</span></button>
+ </nav>
+</div>
+</header>
+<main>
+ <article>
+  <section class="hero">
+    <svg class="art" viewBox="0 0 475 210" aria-hidden="true" fill="none" xmlns="http://www.w3.org/2000/svg">
+<defs>
+  <linearGradient id="edge" x1="0" y1="-84" x2="0" y2="84" gradientUnits="userSpaceOnUse">
+   <stop stop-color="#85ffdc"/><stop offset=".15" stop-color="#16d9ac"/><stop offset=".31" stop-color="#008e72"/><stop offset=".44" stop-color="#13cda6"/><stop offset=".6" stop-color="#00745d"/><stop offset=".88" stop-color="#00a584"/><stop offset="1" stop-color="#45e2b8"/>
+  </linearGradient>
+  <linearGradient id="rim" x2=".74" y2="1">
+   <stop stop-color="#defff6"/><stop offset=".25" stop-color="#7dffdb"/><stop offset=".57" stop-color="#18cba7"/><stop offset=".74" stop-color="#008e74"/><stop offset="1" stop-color="#73ffdb"/>
+  </linearGradient>
+  <linearGradient id="face" x1=".16" y1="0" x2=".85" y2=".95">
+    <stop stop-color="#4cf0c6"/><stop offset=".46" stop-color="#0dca9e"/><stop offset="1" stop-color="#009779"/>
+  </linearGradient>
+  <linearGradient id="shine" x1=".05" y1=".1" x2=".8" y2=".92">
+    <stop stop-color="white" stop-opacity=".6"/><stop offset=".46" stop-color="white" stop-opacity="0"/><stop offset=".65" stop-color="white" stop-opacity=".07"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="gold" x1=".15" y1="0" x2=".8" y2="1">
+   <stop stop-color="#ffea93"/><stop offset=".41" stop-color="#ffcc33"/><stop offset=".95" stop-color="#f5a503"/>
+  </linearGradient>
+  <linearGradient id="goldWall" x1="0" y1="0" x2="0" y2="1">
+   <stop stop-color="#ffe783"/><stop offset=".32" stop-color="#e79610"/><stop offset=".52" stop-color="#ffe362"/><stop offset=".8" stop-color="#de8012"/><stop offset="1" stop-color="#ffb300"/>
+  </linearGradient>
+  <linearGradient id="goldRim" x1=".1" x2=".9" y1=".1" y2=".8">
+   <stop stop-color="#fff8d0"/><stop offset=".51" stop-color="#ffe779"/><stop offset=".88" stop-color="#ffb01b"/><stop offset="1" stop-color="#fff2a5"/>
+  </linearGradient>
+  <radialGradient id="glow"><stop stop-color="#29c99c" stop-opacity=".42"/><stop offset="1" stop-color="#18c78e" stop-opacity="0"/></radialGradient>
+  <radialGradient id="pearl" cx=".25" cy=".2" r=".8"><stop stop-color="#ecfff9"/><stop offset=".55" stop-color="#7eedcd"/><stop offset="1" stop-color="#23c5a7"/></radialGradient>
+  <filter id="lift" x="-60%" width="220%" y="-60%" height="240%"><feDropShadow dx="3" dy="9" stdDeviation="8" flood-color="#149b79" flood-opacity=".23"/></filter>
+  <filter id="warm" x="-60%" width="220%" y="-60%" height="230%"><feDropShadow dx="-4" dy="7" stdDeviation="5" flood-color="#568365" flood-opacity=".21"/></filter>
+  <pattern id="points" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="6" cy="6" r="1" fill="#45b897" opacity=".32"/></pattern>
+  <path id="star" d="M0 -10Q.8 -.8 9 0Q.8 .8 0 10Q-.8 .8 -9 0Q-.8 -.8 0 -10Z"/>
+  <g id="kite"><path fill="#7ce8ca" d="M0 -18 17 -9 17 9 0 18 -17 9 -17 -9Z"/><path fill="#c0ffea" d="M0 -18 17 -9 0 0 -17 -9Z"/><path fill="#3fd6b2" d="M0 0 17 -9 17 9 0 18Z"/><path stroke="#ecfffa" stroke-width=".8" d="M-17 -9 0 0 17 -9M0 18V0"/></g>
+  <g id="tether">
+   <path d="M-36 -40H36V-25H9V-9Q0 -9 -9 -9V-25H-36Z M-9 -10H9V7Q0 8 -9 7ZM-9 11H9V43H-9Z"/>
+   <path fill-rule="evenodd" d="M0 -11C-32 -11 -53 -6 -53 1S-32 13 0 13 53 8 53 1 32 -11 0 -11ZM0 -9C29 -9 49 -5 49 0S29 9 0 9 -49 5 -49 0 -29 -9 0 -9Z"/>
+  </g>
+  <g id="bnb"><path d="M-9 -3 -13 -7 0 -20 13 -7 9 -3 0 -12ZM-9 3 -13 7 0 20 13 7 9 3 0 12ZM-20 0 -16 -4 -12 0 -16 4ZM20 0 16 -4 12 0 16 4ZM-5 0 0 -5 5 0 0 5Z"/></g>
+</defs>
+<g transform="rotate(-16 258 114)">
+ <ellipse cx="265" cy="116" rx="248" ry="78" stroke="white" stroke-width="1.25" opacity=".95"/>
+ <ellipse cx="265" cy="116" rx="275" ry="95" stroke="#31b597" opacity=".14"/>
+ <ellipse cx="265" cy="116" rx="203" ry="61" stroke="#25b89a" opacity=".28" stroke-dasharray="4 5"/>
+ <ellipse cx="265" cy="116" rx="307" ry="112" stroke="#fff" opacity=".77"/>
+</g>
+<path fill="url(#points)" d="M390 127h85v83h-85zM109 0h80v54h-80z" opacity=".58"/>
+<ellipse cx="276" cy="185" rx="155" ry="19" fill="url(#glow)" opacity=".62"/>
+<g filter="url(#lift)" transform="translate(262 98) rotate(-17) scale(.89 .99)">
+ <path fill="url(#edge)" d="M-14 -80A80 80 0 0 0 -14 80H0V-80Z"/>
+ <circle r="80" cx="-14" stroke="#017c65" opacity=".26" stroke-width="1.5"/>
+ <circle r="80" cx="-8" stroke="#b5ffea" opacity=".44" stroke-width="1.5"/>
+ <circle r="80" fill="url(#rim)" stroke="#58e1bd" stroke-width="1.2"/>
+ <circle r="75.5" fill="url(#face)" stroke="#00987a" stroke-width="2"/>
+ <circle r="73.5" stroke="#a9fbe1" stroke-opacity=".87"/>
+ <circle r="69.5" stroke="#007d61" stroke-opacity=".17" stroke-dasharray="1 3" stroke-width="2.2"/>
+ <path d="M-71 23A74.7 74.7 0 0 1 64 -39L-58 48A71 71 0 0 1 -71 23Z" fill="url(#shine)" opacity=".55"/>
+ <use href="#tether" x="-3" y="4" fill="#008265" opacity=".6"/><use href="#tether" x="-1" y="2" fill="#a2e9d7"/><use href="#tether" fill="#fff"/>
+</g>
+<g class="chainCoin" filter="url(#warm)" transform="translate(347 138) rotate(17) scale(.89 1)">
+ <path d="M0 -40H8A40 40 0 0 1 8 40H0Z" fill="url(#goldWall)"/>
+ <circle cx="5" r="40" stroke="#fff494" opacity=".55"/>
+ <circle r="40" fill="url(#goldRim)" stroke="#ffdf65"/>
+ <circle r="37" fill="url(#gold)" stroke="#e9a025" stroke-width="1.4"/><circle r="36" stroke="#fff4bb"/>
+ <circle r="33" stroke="#ffa713" stroke-width="1.4" stroke-dasharray="1 3"/>
+ <g transform="scale(1.22)"><use href="#bnb" fill="#e79703" x="1.5" y="1.5"/><use href="#bnb" fill="white"/></g>
+</g>
+<use href="#kite" transform="translate(136 118) rotate(-13) scale(.72)" opacity=".84"/>
+<use href="#kite" transform="translate(397 51) rotate(19) scale(.56)" opacity=".75"/>
+<circle cx="173" cy="55" r="6" fill="url(#pearl)"/><circle cx="430" cy="141" r="4.5" fill="url(#pearl)"/>
+<circle cx="115" cy="177" r="3.5" fill="#73d9be"/><circle cx="333" cy="22" r="3" fill="#83e5c9"/>
+<use href="#star" transform="translate(172 157)" fill="#27ba97"/><use href="#star" transform="translate(354 65) scale(1.28)" fill="white"/><use href="#star" transform="translate(84 69) scale(.62)" fill="#44c19e"/>
+</svg>
+    <div class="headline"><h1 data-t="due">应付金额</h1><span class="status" role="status"><i></i><span id="badge" data-t="waiting">等待付款</span></span></div>
+    <div class="amount"><strong id="payAmountQ"></strong><button class="mini" id="copyAmountQBtn" aria-label="复制金额"><span class="copyGlyph" id="copyAmountQIcon"><svg class="i i-copy" aria-hidden="true"><use href="#i-copy"/></svg></span></button></div>
+    <div class="meta"><div class="price"><span data-t="orderTotal">订单金额</span> <b><span id="orderMoneyQ"></span> <span id="orderFiatQ"></span></b></div><span class="split"></span>
+    <div class="timer"><svg class="i i-time" aria-hidden="true"><use href="#i-time"/></svg><span data-t="left">剩余时间</span> <time id="timerDisplayQ">--:--:--</time></div></div>
+  </section>
+  <section id="pending">
+   <div class="body">
+    <div class="scanbox">
+      <button class="frame" id="zoom" aria-label="放大收款二维码"><span id="qrcode"></span><span class="magnifier"><svg class="i i-zoom" aria-hidden="true"><use href="#i-zoom"/></svg></span></button>
+      <div class="caption"><svg class="i i-scan" aria-hidden="true"><use href="#i-scan"/></svg><span data-t="scan">使用钱包扫码支付</span></div>
+    </div>
+    <div class="details">
+      <div class="network">
+       <span class="label" data-t="network">转账网络</span>
+       <div class="net"><img id="chainIcon" class="bnb" width="25" height="25" alt="" hidden><b id="payNetworkQ"></b><span id="chainTag" class="tag" hidden></span></div>
+      </div>
+      <section class="to"><div class="label" id="addressLabelQ" data-i18n="receivingAddress">收款地址</div>
+       <div class="address"><code id="walletAddress" dir="ltr"></code></div>
+      </section>
+      <div class="actions">
+       <button id="copyAddressBtn" class="primary"><span class="copyGlyph" id="copyAddressIcon"><svg class="i i-copy" aria-hidden="true"><use href="#i-copy"/></svg></span><span data-t="copy">复制收款地址</span></button>
+       <button id="query" class="secondary"><svg class="i i-refresh" aria-hidden="true"><use href="#i-refresh"/></svg><span data-t="query">查询支付状态</span></button>
+      </div>
+      <button id="reselectPaymentBtn" class="reselect-btn" type="button" style="display:none" data-t="reselect">重新选择付款网络</button>
+    </div>
+   </div>
+   <aside><svg class="i i-warn" aria-hidden="true"><use href="#i-warn"/></svg><div id="notice"></div></aside>
+  </section>
+  <div class="receipt">
+    <span class="label"><svg class="i i-receipt" aria-hidden="true"><use href="#i-receipt"/></svg><span data-t="order">商户订单号</span></span>
+    <div class="ordercode"><span id="orderIdQ" dir="ltr"></span><button class="mini" id="copyOrder" aria-label="复制订单号"><svg class="i i-copy" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
+  </div>
+ </article>
+</main>
+</div>
+<dialog id="dialog" aria-labelledby="modalTitle"><div class="modalTop"><h2 id="modalTitle"></h2><button class="mini" id="closeDialog" aria-label="关闭"><svg class="i i-close" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="modalContent"></div>
+<a id="helpBtnQ" href="#" target="_blank" rel="noopener noreferrer" data-t="contact">联系商户</a></dialog>
